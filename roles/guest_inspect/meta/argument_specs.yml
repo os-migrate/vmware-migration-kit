@@ -1,0 +1,140 @@
+---
+argument_specs:
+  main:
+    short_description: Guest-level precheck for a VMware to OpenStack migration
+    description:
+      - Runs C(virt-inspector) against the NBD export of a VM's disks and applies
+        migration rules to the result.
+      - Produces C(findings) for operators and C(derived.image_properties) for
+        C(import_workloads) to stamp on the resulting image or volume.
+      - Must run on the host that can read the disks, normally the conversion host.
+    options:
+
+      guest_inspect_vm_name:
+        type: str
+        required: true
+        description: Name of the VM being inspected. Used for artifact paths and the set_stats key.
+
+      guest_inspect_nbd_uris:
+        type: list
+        elements: str
+        required: true
+        description:
+          - NBD URIs of the disks to inspect, one entry per disk.
+          - Every disk of the VM should be listed. Inspecting a subset hides whatever
+            is on the others, and is reported as C(DISK_COUNT_MISMATCH) when
+            O(guest_inspect_expected_disk_count) is set.
+
+      guest_inspect_expected_disk_count:
+        type: int
+        required: false
+        description:
+          - Number of disks the VM has according to vCenter. When fewer disks are
+            inspected than this, a blocker is raised.
+
+      guest_inspect_gather_size:
+        type: bool
+        required: false
+        default: true
+        description:
+          - Ask vCenter for the VM's provisioned and in-use sizes, for the duration
+            estimate. Requires C(vcenter_hostname), C(vcenter_username) and
+            C(vcenter_password).
+          - Turn off to supply the figures directly, or to run with no vCenter access.
+
+      guest_inspect_vm_moid:
+        type: str
+        required: false
+        description: Moid of the VM. Resolved from the name when not given.
+
+      guest_inspect_used_bytes:
+        type: int
+        required: false
+        description:
+          - Bytes actually in use across the VM's disks. Collected automatically when
+            O(guest_inspect_gather_size) is enabled and VMware Tools is running.
+          - Much the better basis for the estimate - C(nbdcopy) runs with
+            C(--destination-is-zero), so only non-zero data is copied.
+
+      guest_inspect_used_bytes_source:
+        type: str
+        required: false
+        description: Where the in-use figure came from, so the report can state its caveats.
+
+      guest_inspect_provisioned_bytes:
+        type: int
+        required: false
+        description:
+          - Total provisioned size of the VM's disks. Used only as a fallback when the
+            in-use size is unavailable, and reported as an upper bound when it is.
+
+      guest_inspect_transport:
+        type: str
+        required: false
+        default: vddk
+        choices: [vddk, proxy, nfc]
+        description: Transport the migration will use, for the duration estimate.
+
+      guest_inspect_runs_v2v:
+        type: bool
+        required: false
+        default: true
+        description:
+          - Whether C(virt-v2v-in-place) will run. It is a large near-fixed cost of
+            roughly 380 s.
+
+      guest_inspect_throughput_mib_s:
+        type: dict
+        required: false
+        default: {}
+        description:
+          - Per-transport throughput overrides in MiB/s. Defaults are lab measurements
+            from C(PROXY_VM_MIGRATION_PATH.md) section 16 and describe one network.
+
+      guest_inspect_no_applications:
+        type: bool
+        required: false
+        default: false
+        description:
+          - Skip the guest package list for speed, at the cost of the cloud-init,
+            qemu-guest-agent and VMware-tools rules.
+
+      guest_inspect_fail_on_blocker:
+        type: bool
+        required: false
+        default: true
+        description: Abort the play when a blocking finding is raised.
+
+      guest_inspect_timeout:
+        type: int
+        required: false
+        default: 900
+        description:
+          - Seconds allowed for the inspection. Without C(/dev/kvm) libguestfs falls
+            back to TCG emulation and needs considerably longer.
+
+      guest_inspect_output_dir:
+        type: str
+        required: false
+        description: Directory on the controller where the XML and JSON artifacts are written.
+
+      guest_inspect_conversion_host_distro:
+        type: str
+        required: false
+        description:
+          - Distro ID of the conversion host, used by the BTRFS rule. Defaults to the
+            gathered facts of the host running virt-inspector.
+
+      guest_inspect_support_matrix:
+        type: dict
+        required: false
+        default: {}
+        description: Overrides or extensions to the built-in distro support matrix.
+
+      guest_inspect_set_stats:
+        type: bool
+        required: false
+        default: true
+        description:
+          - Publish the report with C(set_stats) so it appears in the AAP/AWX job
+            artifacts panel and reaches downstream workflow nodes.

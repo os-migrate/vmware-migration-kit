@@ -1,0 +1,94 @@
+---
+# Opt-in precheck. This role is never included by the normal migration path:
+# migration wall-clock is what matters there, and this adds a disk read that
+# buys the migration itself nothing. Run it deliberately, read the report, then
+# migrate.
+
+# Name of the VM being inspected. Used for artifact paths and the set_stats key.
+guest_inspect_vm_name: "{{ vm_name | default('') }}"
+
+# NBD URIs of the disks to inspect, one per disk. Every disk of the VM should
+# be listed: inspecting a subset silently hides whatever is on the others.
+#   - nbd://localhost:10809
+#   - nbd://?socket=/tmp/osm-nbdkit-myvm-1.sock
+guest_inspect_nbd_uris: []
+
+# Disk count according to vCenter, used to catch a partial export. Wire this to
+# the disk list that export_metadata already collects:
+#   guest_inspect_expected_disk_count: "{{ vm_disk_ids.value | length }}"
+guest_inspect_expected_disk_count: ~
+
+# -----------------------------------------------------------------------------
+# Firmware
+# -----------------------------------------------------------------------------
+# The vSphere config.firmware value, "bios" or "efi". This is authoritative and
+# is never overridden: it is how the VM is actually configured to boot, and it
+# is already what migrate.go uses to tag the Cinder volume. Supplying it here
+# lets the precheck cross-check it against the guest disk and warn when the two
+# disagree, which usually means a VM worth looking at by hand.
+guest_inspect_vsphere_firmware: ~
+
+# -----------------------------------------------------------------------------
+# Duration estimate
+# -----------------------------------------------------------------------------
+# Ask vCenter for the VM's sizes instead of being told them. Needs
+# vcenter_hostname/username/password. Turn off to supply the figures yourself,
+# or to run the precheck with no vCenter access at all.
+guest_inspect_gather_size: true
+
+# Moid of the VM. Resolved from the name when not given.
+guest_inspect_vm_moid: ~
+
+# Bytes actually in use across the VM's disks. Much the better input: nbdcopy
+# runs with --destination-is-zero, so only non-zero data is copied. On the lab
+# reference VM that was 5.4 GiB of a 20 GiB disk, so estimating from the
+# provisioned size would have been nearly 4x too pessimistic.
+# Collected automatically from the guest filesystems when possible.
+guest_inspect_used_bytes: ~
+
+# Where the in-use figure came from, so the report can state its own caveats.
+guest_inspect_used_bytes_source: ~
+
+# Total provisioned size. Used only as a fallback, and reported as such.
+guest_inspect_provisioned_bytes: ~
+
+# Transport the migration will use: vddk, proxy or nfc.
+guest_inspect_transport: vddk
+
+# Whether virt-v2v-in-place will run. It is a large near-fixed cost (~380 s).
+guest_inspect_runs_v2v: true
+
+# Per-transport throughput overrides in MiB/s, for a site that has measured its
+# own. Defaults come from PROXY_VM_MIGRATION_PATH.md section 16.
+guest_inspect_throughput_mib_s: {}
+
+# -----------------------------------------------------------------------------
+# Behaviour
+# -----------------------------------------------------------------------------
+# Skip the guest package list. Much faster (the RHEL 9.4 lab guest has 447
+# RPMs), at the cost of the cloud-init, guest-agent and VMware-tools rules.
+guest_inspect_no_applications: false
+
+# Whether a blocking finding should fail the play. Off by default: the job of
+# this role is to show risks, not to decide for you. Turn it on to use the
+# precheck as a gate in an AAP workflow.
+guest_inspect_fail_on_blocker: false
+
+# Seconds to allow for the inspection. Without /dev/kvm libguestfs falls back
+# to TCG emulation and this gets slow.
+guest_inspect_timeout: 900
+
+# Where the JSON artifact is written.
+guest_inspect_output_dir: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate') }}/{{ guest_inspect_vm_name }}"
+
+# Distro of the conversion host, used by the BTRFS rule. Defaults to the facts
+# of the host actually running virt-inspector.
+guest_inspect_conversion_host_distro: "{{ ansible_facts['distribution'] | default('') | lower }}"
+
+# Override or extend the built-in distro support matrix, for example:
+#   {"almalinux": {"min_major": 8}}
+guest_inspect_support_matrix: {}
+
+# Publish the report through set_stats, so it shows up in the AAP/AWX job
+# artifacts panel and reaches downstream workflow nodes.
+guest_inspect_set_stats: true

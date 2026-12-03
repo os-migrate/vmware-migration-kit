@@ -1,0 +1,149 @@
+---
+# Opt-in precheck. Runs virt-inspector against the NBD export of a VM's disks
+# and reports the risks, a rough duration, and the settings the operator may
+# want to apply afterwards.
+#
+# Deliberately not part of the migration path. Migration wall-clock is the
+# thing being optimised there, and this adds a disk read that the migration
+# itself gains nothing from. Advisory only: it changes nothing, on either side.
+#
+# Runs where the disks are readable, so the conversion host (or the proxy
+# transport endpoint), with nbdkit already serving.
+
+- name: Validate inspection inputs
+  ansible.builtin.assert:
+    that:
+      - guest_inspect_vm_name | length > 0
+      - guest_inspect_nbd_uris | length > 0
+    fail_msg: >-
+      guest_inspect requires guest_inspect_vm_name and at least one NBD URI in
+      guest_inspect_nbd_uris.
+    quiet: true
+
+- name: Check that virt-inspector is available
+  ansible.builtin.command: virt-inspector --version
+  register: guest_inspect_version
+  changed_when: false
+  failed_when: false
+
+- name: Fail when guestfs-tools is missing
+  ansible.builtin.fail:
+    msg: >-
+      virt-inspector was not found on {{ inventory_hostname }}. Install the
+      guestfs-tools package on the conversion host.
+  when: guest_inspect_version.rc != 0
+
+- name: Check for hardware acceleration
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: guest_inspect_kvm
+
+- name: Warn when libguestfs will fall back to emulation
+  ansible.builtin.debug:
+    msg: >-
+      /dev/kvm is not present, so the libguestfs appliance runs under TCG
+      emulation. Inspection will take minutes rather than seconds. If this
+      conversion host is itself a VM, enable nested virtualisation.
+  when: not guest_inspect_kvm.stat.exists
+
+# Sizes for the duration estimate. Skipped when the caller already supplied
+# them, or when there are no vCenter credentials to ask with.
+- name: Collect the VM sizes from vCenter
+  ansible.builtin.include_tasks: vm_size.yml
+  when:
+    - guest_inspect_gather_size | bool
+    - guest_inspect_used_bytes is not defined or not guest_inspect_used_bytes
+    - vcenter_hostname | default('') | length > 0
+
+- name: Build the virt-inspector disk arguments
+  ansible.builtin.set_fact:
+    guest_inspect_disk_args: "{{ guest_inspect_disk_args | default([]) + ['-a', item] }}"
+  loop: "{{ guest_inspect_nbd_uris }}"
+
+- name: Inspect the exported disks
+  ansible.builtin.command:
+    argv: >-
+      {{ ['virt-inspector', '--format=raw']
+         + (['--no-applications'] if guest_inspect_no_applications | bool else [])
+         + guest_inspect_disk_args }}
+  environment:
+    # Talk to qemu directly instead of going through libvirt, which avoids the
+    # SELinux and permission dance around the appliance. Same choice poc.sh makes.
+    LIBGUESTFS_BACKEND: direct
+  register: guest_inspect_raw
+  changed_when: false
+  timeout: "{{ guest_inspect_timeout }}"
+
+- name: Turn the XML into risks, an estimate and suggested settings
+  ansible.builtin.set_fact:
+    guest_inspect_report: >-
+      {{ guest_inspect_raw.stdout
+         | os_migrate.vmware_migration_kit.virt_inspector_report(
+             expected_disk_count=guest_inspect_expected_disk_count,
+             conversion_host_distro=guest_inspect_conversion_host_distro,
+             support_matrix=guest_inspect_support_matrix,
+             vsphere_firmware=guest_inspect_vsphere_firmware,
+             provisioned_bytes=guest_inspect_provisioned_bytes,
+             used_bytes=guest_inspect_used_bytes,
+             used_bytes_source=guest_inspect_used_bytes_source,
+             transport=guest_inspect_transport,
+             runs_v2v=guest_inspect_runs_v2v,
+             throughput_mib_s=guest_inspect_throughput_mib_s) }}
+
+- name: Ensure the artifact directory exists
+  ansible.builtin.file:
+    path: "{{ guest_inspect_output_dir }}"
+    state: directory
+    mode: '0755'
+  delegate_to: localhost
+
+- name: Save the raw virt-inspector XML
+  ansible.builtin.copy:
+    content: "{{ guest_inspect_raw.stdout }}"
+    dest: "{{ guest_inspect_output_dir }}/virt-inspector.xml"
+    mode: '0644'
+  delegate_to: localhost
+
+- name: Save the precheck report
+  ansible.builtin.copy:
+    content: "{{ guest_inspect_report | to_nice_json }}"
+    dest: "{{ guest_inspect_output_dir }}/guest_inspect.json"
+    mode: '0644'
+  delegate_to: localhost
+
+- name: Render the human-readable summary
+  ansible.builtin.set_fact:
+    guest_inspect_summary: "{{ lookup('ansible.builtin.template', 'summary.txt.j2') }}"
+  vars:
+    report: "{{ guest_inspect_report }}"
+    vm: "{{ guest_inspect_vm_name }}"
+
+- name: Show the inspection summary
+  ansible.builtin.debug:
+    msg: "{{ guest_inspect_summary.split('\n') }}"
+
+# set_stats puts this in the Artifacts panel of the AAP/AWX job and hands it to
+# every downstream node of the workflow, so a migration job template can read
+# the derived properties straight out of it.
+- name: Publish the report to AAP/AWX artifacts
+  ansible.builtin.set_stats:
+    data: >-
+      {{ {'guest_inspect_' ~ (guest_inspect_vm_name | regex_replace('[^A-Za-z0-9_]', '_')):
+          guest_inspect_report} }}
+    aggregate: true
+    per_host: false
+  when: guest_inspect_set_stats | bool
+
+# Off by default. The role's job is to show the risks, not to decide for you.
+# Turn it on to use the precheck as a gate in an AAP workflow.
+- name: Fail when a blocking risk was found
+  ansible.builtin.fail:
+    msg: >-
+      {{ guest_inspect_vm_name }} has {{ guest_inspect_report.summary.blocker }}
+      blocking finding(s): {{ guest_inspect_report.findings
+                              | selectattr('severity', 'equalto', 'blocker')
+                              | map(attribute='code') | join(', ') }}.
+      See {{ guest_inspect_output_dir }}/guest_inspect.json
+  when:
+    - guest_inspect_fail_on_blocker | bool
+    - not guest_inspect_report.ok
