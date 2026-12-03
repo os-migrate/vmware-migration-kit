@@ -1,0 +1,19 @@
+---
+galaxy_info:
+  author: Mathieu Bultel <mat.bultel@gmail.com>
+  description: >-
+    Inspects the guest filesystem of a VM over its NBD export with virt-inspector,
+    and turns the result into migration findings and derived OpenStack properties.
+  license: Apache-2.0
+
+  min_ansible_version: "2.12"
+
+  galaxy_tags:
+    - vmware
+    - openstack
+    - migration
+    - precheck
+    - virtinspector
+    - libguestfs
+
+dependencies: []
