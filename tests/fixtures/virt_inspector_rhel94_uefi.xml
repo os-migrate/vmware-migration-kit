@@ -1,0 +1,116 @@
+<?xml version="1.0"?>
+<!--
+  Real virt-inspector output from a lab VM, captured over an nbdkit/VDDK export
+  of a single VMDK. The application list is trimmed to the packages the rules
+  care about plus a few neighbours; the original had 447 entries.
+
+  This disk is the interesting case: UEFI (vfat ESP + shim), cloud-init present,
+  open-vm-tools present, no qemu-guest-agent, and only one disk visible even
+  though the VM has two.
+-->
+<operatingsystems>
+  <operatingsystem>
+    <root>/dev/sda4</root>
+    <name>linux</name>
+    <arch>x86_64</arch>
+    <distro>rhel</distro>
+    <product_name>Red Hat Enterprise Linux 9.4 (Plow)</product_name>
+    <major_version>9</major_version>
+    <minor_version>4</minor_version>
+    <package_format>rpm</package_format>
+    <package_management>dnf</package_management>
+    <hostname>rhel9vm</hostname>
+    <osinfo>rhel9.4</osinfo>
+    <mountpoints>
+      <mountpoint dev="/dev/sda4">/</mountpoint>
+      <mountpoint dev="/dev/sda3">/boot</mountpoint>
+      <mountpoint dev="/dev/sda2">/boot/efi</mountpoint>
+    </mountpoints>
+    <filesystems>
+      <filesystem dev="/dev/sda2">
+        <type>vfat</type>
+        <uuid>7B77-95E7</uuid>
+      </filesystem>
+      <filesystem dev="/dev/sda3">
+        <type>xfs</type>
+        <label>boot</label>
+        <uuid>220c8d2c-75fb-493e-9c57-881b87fb0ba5</uuid>
+      </filesystem>
+      <filesystem dev="/dev/sda4">
+        <type>xfs</type>
+        <label>root</label>
+        <uuid>bd68c799-a267-4020-a22d-42d3d43b8175</uuid>
+      </filesystem>
+    </filesystems>
+    <applications>
+      <application>
+        <name>NetworkManager</name>
+        <epoch>1</epoch>
+        <version>1.46.0</version>
+        <release>13.el9_4</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>bash</name>
+        <version>5.1.8</version>
+        <release>9.el9</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>chrony</name>
+        <version>4.5</version>
+        <release>1.el9</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>cloud-init</name>
+        <version>23.4</version>
+        <release>7.el9_4.5</release>
+        <arch>noarch</arch>
+      </application>
+      <application>
+        <name>coreutils</name>
+        <version>8.32</version>
+        <release>35.el9</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>dracut</name>
+        <version>057</version>
+        <release>70.git20240115.el9_4</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>grub2-efi-x64</name>
+        <epoch>1</epoch>
+        <version>2.06</version>
+        <release>86.el9_4</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>kernel</name>
+        <version>5.14.0</version>
+        <release>427.28.1.el9_4</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>kernel-core</name>
+        <version>5.14.0</version>
+        <release>427.28.1.el9_4</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>open-vm-tools</name>
+        <version>12.3.5</version>
+        <release>1.el9</release>
+        <arch>x86_64</arch>
+      </application>
+      <application>
+        <name>shim-x64</name>
+        <version>15.8</version>
+        <release>4.el9_3</release>
+        <arch>x86_64</arch>
+      </application>
+    </applications>
+  </operatingsystem>
+</operatingsystems>

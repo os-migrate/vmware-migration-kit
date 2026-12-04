@@ -1,0 +1,58 @@
+{% set d = report.derived %}
+{% set s = report.summary %}
+{% set e = report.estimate %}
+══════════════════════════════════════════════════════════════════════════════
+ MIGRATION PRECHECK — {{ vm }}
+══════════════════════════════════════════════════════════════════════════════
+ {{ d.product_name | default('unknown OS') }} ({{ d.osinfo | default('?') }}), {{ d.arch | default('?') }}
+ hostname {{ d.hostname | default('?') }}   root {{ d.root_device | default('?') }}
+ firmware {{ d.firmware.effective | upper }} (per {{ d.firmware.source }})
+ disks seen: {{ d.disks_detected | join(', ') if d.disks_detected else 'none' }}{% if not d.disk_count_reliable %} (LVM/multipath, count not reliable){% endif %}
+
+
+ ESTIMATED DURATION
+{% if e.available %}
+   {{ e.range_human }}   (point estimate {{ e.human }})
+     copy {{ e.copy_seconds }} s + virt-v2v {{ e.v2v_seconds }} s + overhead {{ e.overhead_seconds }} s
+{% for a in e.assumptions %}
+     · {{ a }}
+{% endfor %}
+{% else %}
+   not available: {{ e.reason }}
+{% endif %}
+
+ RISKS
+{% if report.findings %}
+{% for f in report.findings %}
+ {{ '%-8s' | format(f.severity | upper) }} {{ f.code }}
+          {{ f.message }}
+{% if f.remediation %}
+          → {{ f.remediation }}
+{% endif %}
+{% endfor %}
+{% else %}
+   none found
+{% endif %}
+
+ SETTINGS
+   Set for you by the migration, from the vSphere VM config:
+{% if d.volume_image_properties_set_by_kit %}
+{% for k, v in d.volume_image_properties_set_by_kit | dictsort %}
+     {{ k }}={{ v }}
+{% endfor %}
+{% else %}
+     (none)
+{% endif %}
+   For you to set, if you want them — the migration does not:
+{% if d.suggested_volume_image_properties %}
+{% for k, v in d.suggested_volume_image_properties | dictsort %}
+     openstack volume set --image-property {{ k }}={{ v }} <volume>
+{% endfor %}
+{% else %}
+     (none)
+{% endif %}
+──────────────────────────────────────────────────────────────────────────────
+ {{ s.blocker }} blocker(s), {{ s.warning }} warning(s), {{ s.info }} info
+ {{ 'No blocking risks found.' if report.ok else 'Blocking risks found — review before migrating.' }}
+ This is advisory. Nothing was changed, and the migration itself is unaffected.
+══════════════════════════════════════════════════════════════════════════════
