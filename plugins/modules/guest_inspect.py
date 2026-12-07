@@ -47,9 +47,15 @@ options:
     required: true
   vddkpath:
     description:
-      - Inventory path the VM is looked up under.
+      - Inventory folder the VM lives in, for example C(/Datacenter/vm/Production).
+      - Optional. When it is empty, or the VM is not found under it, the module searches
+        the whole inventory by name instead, at any folder depth in any datacenter.
+      - Supply it when several VMs share a name, which the module reports rather than
+        guessing at. The rest of the kit takes it from the C(hw_folder) in the
+        C(guest_info.json) that C(export_metadata) writes.
+      - There is no default. C(/ha-datacenter/vm) is the standalone-ESXi layout, and a
+        vCenter uses C(/<datacenter>/vm/<folders...>).
     type: str
-    default: /ha-datacenter/vm/
   libdir:
     description:
       - Directory holding the VMware VDDK libraries.

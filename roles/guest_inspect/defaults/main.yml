@@ -12,7 +12,13 @@
 # Reused from the rest of the collection
 # ---------------------------------------------------------------------------
 guest_inspect_vmware_insecure: "{{ vmware_insecure | default(false) | bool }}"
-guest_inspect_vddk_path: "{{ global_vddk_path | default('/ha-datacenter/vm/') }}"
+# Inventory folder the VM lives in - what the rest of the kit calls vddkpath.
+# Left empty on purpose: the role fills it from the hw_folder in
+# export_metadata's guest_info.json when that exists, and otherwise the module
+# searches the inventory by name. There is no sane default, since
+# "/ha-datacenter/vm" is the standalone-ESXi layout while a vCenter uses
+# "/<datacenter>/vm/<folders...>".
+guest_inspect_vddk_path: ""
 guest_inspect_libdir: "{{ libdir | default('/usr/lib/vmware-vix-disklib') }}"
 guest_inspect_transport: "{{ transport | default('vddk') }}"
 guest_inspect_debug: "{{ debug | default(false) | bool }}"

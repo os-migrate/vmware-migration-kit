@@ -21,7 +21,12 @@ argument_specs:
       guest_inspect_vddk_path:
         type: str
         required: false
-        description: Inventory path the VM is looked up under. Defaults to C(global_vddk_path).
+        description:
+          - Inventory folder the VM lives in - what the rest of the kit calls C(vddkpath).
+          - Normally left alone. The role fills it from the C(hw_folder) in
+            C(export_metadata)'s C(guest_info.json) when that file exists, and otherwise
+            the module searches the inventory by name.
+          - Set it by hand only when several VMs share a name.
 
       guest_inspect_libdir:
         type: str

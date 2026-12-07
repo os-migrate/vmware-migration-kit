@@ -108,9 +108,22 @@ ansible-playbook -i inventory.yml \
 ```
 
 Reused as-is: `vcenter_hostname`, `vcenter_username`, `vcenter_password`,
-`vmware_insecure`, `global_vddk_path`, `libdir`, `transport`,
-`custom_nbdkit_plugin`, `nbdkit_options`, `skip_conversion`, `debug`,
-`os_migrate_vmw_data_dir`.
+`vmware_insecure`, `libdir`, `transport`, `custom_nbdkit_plugin`,
+`nbdkit_options`, `skip_conversion`, `debug`, `os_migrate_vmw_data_dir`.
+
+### Finding the VM
+
+The role does not need to be told where the VM is. If `export_metadata` has
+already run, it takes the inventory path from the `hw_folder` in that VM's
+`guest_info.json` — the same source `import_workloads` uses for `vddkpath`.
+Otherwise the module searches the whole inventory by name, at any folder depth
+in any datacenter.
+
+There is deliberately no default path. `/ha-datacenter/vm` is the
+standalone-ESXi layout; a vCenter uses `/<datacenter>/vm/<folders...>`, so a
+default would be wrong on exactly the setups people use. If two VMs share a
+name the module says so and lists both, rather than picking one — set
+`guest_inspect_vddk_path` to disambiguate.
 
 ## Outputs
 

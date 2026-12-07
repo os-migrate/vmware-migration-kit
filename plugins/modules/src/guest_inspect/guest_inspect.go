@@ -49,16 +49,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"strings"
 	"time"
 
 	moduleutils "vmware-migration-kit/plugins/module_utils"
 	"vmware-migration-kit/plugins/module_utils/ansible"
-	"vmware-migration-kit/plugins/module_utils/connectivity"
 	"vmware-migration-kit/plugins/module_utils/logger"
 	"vmware-migration-kit/plugins/module_utils/nbdkit"
 	osmvmware "vmware-migration-kit/plugins/module_utils/vmware"
 
+	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/object"
+	"github.com/vmware/govmomi/view"
 	"github.com/vmware/govmomi/vim25/mo"
 	"github.com/vmware/govmomi/vim25/types"
 )
@@ -125,6 +129,78 @@ type Response struct {
 
 func failed(msg string, facts VsphereFacts) Response {
 	return Response{Msg: msg, Failed: true, Facts: facts}
+}
+
+// resolveVM finds the VM by inventory path when one is given, and by name
+// across the whole inventory otherwise.
+//
+// The path is the fast, unambiguous route, but it is only known once
+// export_metadata has dumped guest_info.json (the rest of the kit reads
+// hw_folder out of it). A precheck is often the first thing anyone runs, so
+// requiring that would be the wrong way round - and there is no usable
+// default, since "/ha-datacenter/vm" is the standalone-ESXi layout and a
+// vCenter uses "/<datacenter>/vm/<folders...>".
+//
+// The fallback walks every VirtualMachine from the root folder, so it finds
+// VMs at any folder depth in any datacenter. A duplicate name is reported
+// rather than guessed at.
+func resolveVM(ctx context.Context, client *govmomi.Client, vmPath, vmName string) (*object.VirtualMachine, error) {
+	finder := find.NewFinder(client.Client, false)
+
+	if vmPath != "" {
+		// path.Join also collapses the "/ha-datacenter/vm/" + "/" + name case
+		// that produced a "//" in the lookup.
+		vm, err := finder.VirtualMachine(ctx, path.Join(vmPath, vmName))
+		if err == nil {
+			return vm, nil
+		}
+		logger.Log.Infof("VM not found at %s (%v), searching the inventory by name",
+			path.Join(vmPath, vmName), err)
+	}
+
+	m := view.NewManager(client.Client)
+	container, err := m.CreateContainerView(ctx, client.ServiceContent.RootFolder,
+		[]string{"VirtualMachine"}, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open an inventory view: %w", err)
+	}
+	defer func() {
+		if err := container.Destroy(ctx); err != nil {
+			logger.Log.Infof("Failed to destroy the inventory view: %v", err)
+		}
+	}()
+
+	var vms []mo.VirtualMachine
+	if err := container.Retrieve(ctx, []string{"VirtualMachine"}, []string{"name"}, &vms); err != nil {
+		return nil, fmt.Errorf("failed to list VMs: %w", err)
+	}
+
+	var matches []types.ManagedObjectReference
+	for _, vm := range vms {
+		if vm.Name == vmName {
+			matches = append(matches, vm.Self)
+		}
+	}
+
+	switch len(matches) {
+	case 1:
+		return object.NewVirtualMachine(client.Client, matches[0]), nil
+	case 0:
+		return nil, fmt.Errorf("VM %q was not found anywhere in the inventory of %d VM(s)",
+			vmName, len(vms))
+	default:
+		var paths []string
+		for _, ref := range matches {
+			if element, err := finder.Element(ctx, ref); err == nil {
+				paths = append(paths, element.Path)
+			} else {
+				paths = append(paths, ref.Value)
+			}
+		}
+		return nil, fmt.Errorf("VM name %q is ambiguous, it matches %d VMs (%s) - "+
+			"set vddkpath to the folder of the one you mean",
+			vmName, len(matches), strings.Join(paths, ", "))
+	}
 }
 
 // gatherFacts reads the VM before the snapshot exists, so the figures describe
@@ -314,10 +390,9 @@ func run(a ModuleArgs) Response {
 		return failed("Failed to authenticate to vCenter "+a.Server+": "+err.Error(), VsphereFacts{})
 	}
 
-	vmpath := ansible.DefaultIfEmpty(a.VddkPath, "/ha-datacenter/vm/") + "/" + a.VmName
-	vm, err := connectivity.CheckVCenterConnectivity(ctx, find.NewFinder(client.Client), vmpath)
+	vm, err := resolveVM(ctx, client, a.VddkPath, a.VmName)
 	if err != nil {
-		return failed("Failed to find VM "+a.VmName+": "+err.Error(), VsphereFacts{})
+		return failed(err.Error(), VsphereFacts{})
 	}
 
 	vddk := &osmvmware.VddkConfig{
