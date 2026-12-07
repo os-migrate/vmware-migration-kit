@@ -36,6 +36,35 @@
       conversion host is itself a VM, enable nested virtualisation.
   when: not guest_inspect_kvm.stat.exists
 
+# The inventory path is what the rest of the kit calls vddkpath, and it reads
+# it out of the guest_info.json that export_metadata dumps (see
+# import_workloads/tasks/nbdkit.yml). Reuse that when it is there: it is exact,
+# and it disambiguates VMs that share a name across datacenters or folders.
+#
+# When it is not there - a precheck is often the first thing anyone runs - the
+# module searches the inventory by name instead. There is no sane default to
+# fall back on: "/ha-datacenter/vm" is the standalone-ESXi layout, and a
+# vCenter uses "/<datacenter>/vm/<folders...>".
+- name: Look for metadata exported earlier
+  ansible.builtin.stat:
+    path: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate') }}/{{ vm_name }}/guest_info.json"
+  register: guest_inspect_metadata
+  delegate_to: localhost
+
+- name: Read the VM inventory path from the exported metadata
+  when: guest_inspect_metadata.stat.exists
+  block:
+    - name: Slurp guest_info.json
+      ansible.builtin.slurp:
+        src: "{{ guest_inspect_metadata.stat.path }}"
+      register: guest_inspect_guest_info
+      delegate_to: localhost
+
+    - name: Set the VM inventory path
+      ansible.builtin.set_fact:
+        guest_inspect_vddk_path: >-
+          {{ (guest_inspect_guest_info.content | b64decode | from_json).hw_folder | default('') }}
+
 - name: Inspect the guest
   # Exports every disk with nbdkit and runs virt-inspector across all of them.
   # Takes a VMware snapshot of the source VM and removes it again: VDDK cannot
