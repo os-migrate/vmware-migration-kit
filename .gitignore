@@ -90,8 +90,15 @@ tests/integration/.gostack
 # collection tarball
 os_migrate-vmware_migration_kit-*.tar.gz
 
-# do not commit binaries!
-plugins/modules/create_server
-plugins/modules/import_image
-plugins/modules/migrate
-plugins/modules/volume_metadata_info
+# Do not commit binaries!
+#
+# Everything directly in plugins/modules/ is output from `make binaries`:
+# compiled Go binaries for "package main" modules, and symlinks to
+# module_dispatcher for the rest. Only the Python wrappers and the Go sources
+# under src/ belong in git.
+#
+# Listed as a pattern rather than one line per module, so a new Go module does
+# not silently become committable the day someone forgets to add it here.
+plugins/modules/*
+!plugins/modules/*.py
+!plugins/modules/src/

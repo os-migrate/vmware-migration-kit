@@ -1,24 +1,14 @@
 ---
-# Opt-in precheck. Runs virt-inspector against the NBD export of a VM's disks
-# and reports the risks, a rough duration, and the settings the operator may
-# want to apply afterwards.
+# Opt-in precheck for one VM. Loop it over vms_list with vm_name as the loop
+# variable, the way gather_guest_metadata.yml already does.
 #
 # Deliberately not part of the migration path. Migration wall-clock is the
-# thing being optimised there, and this adds a disk read that the migration
-# itself gains nothing from. Advisory only: it changes nothing, on either side.
+# thing being optimised there, and this buys the migration itself nothing.
 #
-# Runs where the disks are readable, so the conversion host (or the proxy
-# transport endpoint), with nbdkit already serving.
-
-- name: Validate inspection inputs
-  ansible.builtin.assert:
-    that:
-      - guest_inspect_vm_name | length > 0
-      - guest_inspect_nbd_uris | length > 0
-    fail_msg: >-
-      guest_inspect requires guest_inspect_vm_name and at least one NBD URI in
-      guest_inspect_nbd_uris.
-    quiet: true
+# Runs on the conversion host: that is where nbdkit, the VDDK libraries and
+# guestfs-tools are. The module owns the whole lifetime - snapshot, nbdkit,
+# virt-inspector, teardown - because nbdkit is started with --exit-with-parent
+# and would not survive a module that merely started it.
 
 - name: Check that virt-inspector is available
   ansible.builtin.command: virt-inspector --version
@@ -46,46 +36,47 @@
       conversion host is itself a VM, enable nested virtualisation.
   when: not guest_inspect_kvm.stat.exists
 
-# Sizes for the duration estimate. Skipped when the caller already supplied
-# them, or when there are no vCenter credentials to ask with.
-- name: Collect the VM sizes from vCenter
-  ansible.builtin.include_tasks: vm_size.yml
+- name: Inspect the guest
+  # Exports every disk with nbdkit and runs virt-inspector across all of them.
+  # Takes a VMware snapshot of the source VM and removes it again: VDDK cannot
+  # read the disks of a powered-on VM without one.
+  os_migrate.vmware_migration_kit.guest_inspect:
+    server: "{{ vcenter_hostname }}"
+    user: "{{ vcenter_username }}"
+    password: "{{ vcenter_password }}"
+    vmname: "{{ vm_name }}"
+    vddkpath: "{{ guest_inspect_vddk_path }}"
+    libdir: "{{ guest_inspect_libdir }}"
+    vmware_insecure: "{{ guest_inspect_vmware_insecure }}"
+    custom_nbdkit_plugin: "{{ guest_inspect_custom_nbdkit_plugin }}"
+    nbdkit_options: "{{ guest_inspect_nbdkit_options }}"
+    no_applications: "{{ guest_inspect_no_applications }}"
+    inspect_timeout: "{{ guest_inspect_timeout }}"
+    debug: "{{ guest_inspect_debug }}"
+  register: guest_inspect_result
+
+- name: Warn when a snapshot was left behind
+  ansible.builtin.debug:
+    msg: >-
+      A VMware snapshot was created on {{ vm_name }} and could not be removed.
+      Remove it by hand before migrating, or the migration will stack another
+      snapshot on top of it.
   when:
-    - guest_inspect_gather_size | bool
-    - guest_inspect_used_bytes is not defined or not guest_inspect_used_bytes
-    - vcenter_hostname | default('') | length > 0
-
-- name: Build the virt-inspector disk arguments
-  ansible.builtin.set_fact:
-    guest_inspect_disk_args: "{{ guest_inspect_disk_args | default([]) + ['-a', item] }}"
-  loop: "{{ guest_inspect_nbd_uris }}"
-
-- name: Inspect the exported disks
-  ansible.builtin.command:
-    argv: >-
-      {{ ['virt-inspector', '--format=raw']
-         + (['--no-applications'] if guest_inspect_no_applications | bool else [])
-         + guest_inspect_disk_args }}
-  environment:
-    # Talk to qemu directly instead of going through libvirt, which avoids the
-    # SELinux and permission dance around the appliance. Same choice poc.sh makes.
-    LIBGUESTFS_BACKEND: direct
-  register: guest_inspect_raw
-  changed_when: false
-  timeout: "{{ guest_inspect_timeout }}"
+    - guest_inspect_result.facts.snapshot_taken | default(false) | bool
+    - not (guest_inspect_result.facts.snapshot_removed | default(false) | bool)
 
 - name: Turn the XML into risks, an estimate and suggested settings
   ansible.builtin.set_fact:
     guest_inspect_report: >-
-      {{ guest_inspect_raw.stdout
+      {{ guest_inspect_result.xml
          | os_migrate.vmware_migration_kit.virt_inspector_report(
-             expected_disk_count=guest_inspect_expected_disk_count,
+             expected_disk_count=guest_inspect_result.facts.disk_count,
              conversion_host_distro=guest_inspect_conversion_host_distro,
              support_matrix=guest_inspect_support_matrix,
-             vsphere_firmware=guest_inspect_vsphere_firmware,
-             provisioned_bytes=guest_inspect_provisioned_bytes,
-             used_bytes=guest_inspect_used_bytes,
-             used_bytes_source=guest_inspect_used_bytes_source,
+             vsphere_firmware=guest_inspect_result.facts.firmware,
+             provisioned_bytes=guest_inspect_result.facts.provisioned_bytes,
+             used_bytes=guest_inspect_result.facts.used_bytes,
+             used_bytes_source=guest_inspect_result.facts.used_bytes_source,
              transport=guest_inspect_transport,
              runs_v2v=guest_inspect_runs_v2v,
              throughput_mib_s=guest_inspect_throughput_mib_s) }}
@@ -99,7 +90,7 @@
 
 - name: Save the raw virt-inspector XML
   ansible.builtin.copy:
-    content: "{{ guest_inspect_raw.stdout }}"
+    content: "{{ guest_inspect_result.xml }}"
     dest: "{{ guest_inspect_output_dir }}/virt-inspector.xml"
     mode: '0644'
   delegate_to: localhost
@@ -116,19 +107,18 @@
     guest_inspect_summary: "{{ lookup('ansible.builtin.template', 'summary.txt.j2') }}"
   vars:
     report: "{{ guest_inspect_report }}"
-    vm: "{{ guest_inspect_vm_name }}"
+    vm: "{{ vm_name }}"
 
 - name: Show the inspection summary
   ansible.builtin.debug:
     msg: "{{ guest_inspect_summary.split('\n') }}"
 
 # set_stats puts this in the Artifacts panel of the AAP/AWX job and hands it to
-# every downstream node of the workflow, so a migration job template can read
-# the derived properties straight out of it.
+# every downstream node of the workflow.
 - name: Publish the report to AAP/AWX artifacts
   ansible.builtin.set_stats:
     data: >-
-      {{ {'guest_inspect_' ~ (guest_inspect_vm_name | regex_replace('[^A-Za-z0-9_]', '_')):
+      {{ {'guest_inspect_' ~ (vm_name | regex_replace('[^A-Za-z0-9_]', '_')):
           guest_inspect_report} }}
     aggregate: true
     per_host: false
@@ -139,7 +129,7 @@
 - name: Fail when a blocking risk was found
   ansible.builtin.fail:
     msg: >-
-      {{ guest_inspect_vm_name }} has {{ guest_inspect_report.summary.blocker }}
+      {{ vm_name }} has {{ guest_inspect_report.summary.blocker }}
       blocking finding(s): {{ guest_inspect_report.findings
                               | selectattr('severity', 'equalto', 'blocker')
                               | map(attribute='code') | join(', ') }}.
