@@ -1,0 +1,449 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Copyright 2026 Red Hat, Inc.
+ *
+ */
+
+// guest_inspect exports a VM's disks with nbdkit and runs virt-inspector
+// against them, returning the raw XML together with the vSphere facts that
+// only a vCenter session can supply.
+//
+// Why one module rather than "start nbdkit" plus "inspect":
+// buildNbdkitArgs passes --exit-with-parent, so nbdkit dies with the process
+// that spawned it. An Ansible module exits as soon as it prints its JSON, so a
+// module that only started nbdkit would leave nothing listening for the next
+// task. Owning the whole lifetime in one process also means the snapshot and
+// the nbdkit children are torn down on every path out, including the error
+// ones - the alternative leaks them on every play that fails halfway.
+//
+// This is a standalone binary rather than a module_dispatcher symlink because
+// it uses module_utils/nbdkit, which reaches module_utils/vmware, which links
+// libnbd through cgo. The dispatcher binary must stay free of that.
+//
+// The module returns XML, not findings. The rules live in the Python filter
+// plugin, where they can be unit-tested against recorded XML with no vCenter,
+// no nbdkit and no conversion host.
+//
+// It takes a VMware snapshot. VDDK cannot read the disks of a powered-on VM
+// without one (every branch of buildNbdkitArgs passes snapshot=...), so this
+// is not a zero-impact read: creating and removing a snapshot costs IO on the
+// source VM, and removal can briefly stun it. The snapshot is always removed,
+// and the module logs what it is about to do before it does it.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"time"
+
+	moduleutils "vmware-migration-kit/plugins/module_utils"
+	"vmware-migration-kit/plugins/module_utils/ansible"
+	"vmware-migration-kit/plugins/module_utils/connectivity"
+	"vmware-migration-kit/plugins/module_utils/logger"
+	"vmware-migration-kit/plugins/module_utils/nbdkit"
+	osmvmware "vmware-migration-kit/plugins/module_utils/vmware"
+
+	"github.com/vmware/govmomi/find"
+	"github.com/vmware/govmomi/vim25/mo"
+	"github.com/vmware/govmomi/vim25/types"
+)
+
+// defaultInspectTimeout bounds the whole run. Without /dev/kvm the libguestfs
+// appliance falls back to TCG emulation and inspection takes minutes, so this
+// is generous.
+const defaultInspectTimeout = 1800
+
+// ModuleArgs are the Ansible module arguments. The names match the existing
+// migrate module so the role can reuse the variables it already has.
+type ModuleArgs struct {
+	User           string                 `json:"user"`
+	Password       string                 `json:"password"`
+	Server         string                 `json:"server"`
+	VmName         string                 `json:"vmname"`
+	VddkPath       string                 `json:"vddkpath"`
+	Libdir         string                 `json:"libdir"`
+	VmwareInsecure bool                   `json:"vmware_insecure"`
+	Compression    string                 `json:"compression"`
+	CustomPlugin   string                 `json:"custom_nbdkit_plugin"`
+	NbdkitOptions  map[string]interface{} `json:"nbdkit_options"`
+	NoApplications bool                   `json:"no_applications"`
+	InspectTimeout int                    `json:"inspect_timeout"`
+	Debug          bool                   `json:"debug"`
+}
+
+// DiskFact is what vCenter knows about one disk.
+type DiskFact struct {
+	Key             int32  `json:"key"`
+	Label           string `json:"label"`
+	CapacityBytes   int64  `json:"capacity_bytes"`
+	DatastorePath   string `json:"datastore_path"`
+	ThinProvisioned bool   `json:"thin_provisioned"`
+}
+
+// VsphereFacts holds what only a vCenter session can answer, gathered in the
+// session this module already has. It replaces what would otherwise be three
+// separate vmware_rest round-trips from the playbook.
+type VsphereFacts struct {
+	Moid             string     `json:"moid"`
+	PowerState       string     `json:"power_state"`
+	Firmware         string     `json:"firmware"`
+	GuestID          string     `json:"guest_id"`
+	GuestFullName    string     `json:"guest_full_name"`
+	ToolsStatus      string     `json:"tools_status"`
+	DiskCount        int        `json:"disk_count"`
+	Disks            []DiskFact `json:"disks"`
+	ProvisionedBytes int64      `json:"provisioned_bytes"`
+	UsedBytes        int64      `json:"used_bytes"`
+	UsedBytesSource  string     `json:"used_bytes_source"`
+	SnapshotTaken    bool       `json:"snapshot_taken"`
+	SnapshotRemoved  bool       `json:"snapshot_removed"`
+}
+
+// Response is the Ansible module result.
+type Response struct {
+	Msg     string       `json:"msg"`
+	Changed bool         `json:"changed"`
+	Failed  bool         `json:"failed"`
+	Xml     string       `json:"xml"`
+	Facts   VsphereFacts `json:"facts"`
+}
+
+func failed(msg string, facts VsphereFacts) Response {
+	return Response{Msg: msg, Failed: true, Facts: facts}
+}
+
+// gatherFacts reads the VM before the snapshot exists, so the figures describe
+// the VM rather than the snapshot.
+func gatherFacts(ctx context.Context, vddk *osmvmware.VddkConfig) (VsphereFacts, error) {
+	facts := VsphereFacts{Moid: vddk.VirtualMachine.Reference().Value}
+
+	var vm mo.VirtualMachine
+	props := []string{
+		"config.firmware", "config.hardware.device", "runtime.powerState",
+		"summary.guest", "guest.disk", "guest.toolsRunningStatus",
+	}
+	if err := vddk.VirtualMachine.Properties(ctx, vddk.VirtualMachine.Reference(), props, &vm); err != nil {
+		return facts, fmt.Errorf("failed to read VM properties: %w", err)
+	}
+
+	facts.PowerState = string(vm.Runtime.PowerState)
+	if vm.Config != nil {
+		facts.Firmware = vm.Config.Firmware
+	}
+	if vm.Summary.Guest != nil {
+		facts.GuestID = vm.Summary.Guest.GuestId
+		facts.GuestFullName = vm.Summary.Guest.GuestFullName
+	}
+	if vm.Guest != nil {
+		facts.ToolsStatus = vm.Guest.ToolsRunningStatus
+	}
+
+	if vm.Config != nil {
+		for _, device := range vm.Config.Hardware.Device {
+			disk, ok := device.(*types.VirtualDisk)
+			if !ok {
+				continue
+			}
+			d := DiskFact{Key: disk.Key, CapacityBytes: disk.CapacityInBytes}
+			if info := disk.GetVirtualDevice().DeviceInfo; info != nil {
+				d.Label = info.GetDescription().Label
+			}
+			if backing, ok := disk.Backing.(*types.VirtualDiskFlatVer2BackingInfo); ok {
+				d.DatastorePath = backing.FileName
+				if backing.ThinProvisioned != nil {
+					d.ThinProvisioned = *backing.ThinProvisioned
+				}
+			}
+			facts.ProvisionedBytes += d.CapacityBytes
+			facts.Disks = append(facts.Disks, d)
+		}
+	}
+	facts.DiskCount = len(facts.Disks)
+
+	// In-use bytes from the guest filesystems, via VMware Tools. This is the
+	// figure that matters for a duration estimate: nbdcopy runs with
+	// --destination-is-zero, so only non-zero data crosses the wire, and on a
+	// thin guest that is a fraction of the provisioned size.
+	//
+	// It is a floor. Swap and unmounted filesystems are not counted, and
+	// blocks freed but never trimmed are still non-zero and still copied. The
+	// report states that caveat wherever it uses this number.
+	//
+	// Needs Tools running in a powered-on guest. When it is absent UsedBytes
+	// stays zero and the report falls back to the provisioned size, saying so,
+	// rather than inventing a figure.
+	if vm.Guest != nil {
+		for _, d := range vm.Guest.Disk {
+			if d.Capacity > 0 {
+				facts.UsedBytes += d.Capacity - d.FreeSpace
+			}
+		}
+	}
+	if facts.UsedBytes > 0 {
+		facts.UsedBytesSource = "guest_filesystems"
+	}
+
+	return facts, nil
+}
+
+// snapshotDiskPaths returns the datastore path of every disk as it exists in
+// the snapshot. These differ from the base disk paths, and they are what
+// nbdkit has to be pointed at.
+func snapshotDiskPaths(ctx context.Context, vddk *osmvmware.VddkConfig) ([]string, map[string]int64, error) {
+	var snapshot mo.VirtualMachineSnapshot
+	err := vddk.VirtualMachine.Properties(ctx, vddk.SnapshotReference, []string{"config.hardware"}, &snapshot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read snapshot properties: %w", err)
+	}
+
+	var paths []string
+	sizes := make(map[string]int64)
+	for _, device := range snapshot.Config.Hardware.Device {
+		disk, ok := device.(*types.VirtualDisk)
+		if !ok {
+			continue
+		}
+		backing, ok := disk.Backing.(types.BaseVirtualDeviceFileBackingInfo)
+		if !ok {
+			continue
+		}
+		name := backing.GetVirtualDeviceFileBackingInfo().FileName
+		paths = append(paths, name)
+		sizes[name] = disk.CapacityInBytes
+	}
+	if len(paths) == 0 {
+		return nil, nil, fmt.Errorf("the snapshot exposes no disks")
+	}
+	return paths, sizes, nil
+}
+
+// exportDisks starts one nbdkit per disk and returns their NBD URIs plus a
+// stop function. Servers already started are included in the stopper even when
+// a later disk fails, so a partial failure leaves nothing running.
+func exportDisks(cfg *nbdkit.NbdkitConfig, paths []string, sizes map[string]int64) ([]string, func(), error) {
+	var servers []*nbdkit.NbdkitServer
+	stop := func() {
+		for _, s := range servers {
+			if err := s.Stop(); err != nil {
+				logger.Log.Infof("Failed to stop nbdkit: %v", err)
+			}
+		}
+		servers = nil
+	}
+
+	var uris []string
+	for _, path := range paths {
+		// A fresh random id per disk: RunNbdKitSocks derives the socket name
+		// from it, so a shared one would make every disk collide on one socket.
+		r, err := moduleutils.GenRandom(8)
+		if err != nil {
+			stop()
+			return nil, nil, fmt.Errorf("failed to generate a socket id: %w", err)
+		}
+		cfg.UUID = r
+		cfg.DiskSize = sizes[path]
+
+		server, err := cfg.RunNbdKitSocks(path)
+		if err != nil {
+			stop()
+			return nil, nil, fmt.Errorf("failed to export %s: %w", path, err)
+		}
+		servers = append(servers, server)
+		uris = append(uris, server.GetSocketPath())
+	}
+	return uris, stop, nil
+}
+
+// runVirtInspector inspects every disk in one call. Passing all of them
+// matters: inspecting a subset silently hides whatever is on the others.
+func runVirtInspector(ctx context.Context, uris []string, noApplications bool) (string, error) {
+	args := []string{"--format=raw"}
+	if noApplications {
+		args = append(args, "--no-applications")
+	}
+	for _, uri := range uris {
+		args = append(args, "-a", uri)
+	}
+
+	cmd := exec.CommandContext(ctx, "virt-inspector", args...)
+	// Talk to qemu directly rather than through libvirt, which avoids the
+	// SELinux and permission dance around the appliance.
+	cmd.Env = append(os.Environ(), "LIBGUESTFS_BACKEND=direct")
+
+	logger.Log.Infof("Running virt-inspector over %d disk(s)", len(uris))
+	out, err := cmd.Output()
+	if err != nil {
+		stderr := ""
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			stderr = string(ee.Stderr)
+		}
+		return "", fmt.Errorf("virt-inspector failed: %w: %s", err, stderr)
+	}
+	return string(out), nil
+}
+
+// run does the work and returns a Response. It never calls os.Exit, because
+// os.Exit skips deferred calls and the snapshot removal and nbdkit teardown
+// are deferred.
+func run(a ModuleArgs) Response {
+	timeout := a.InspectTimeout
+	if timeout <= 0 {
+		timeout = defaultInspectTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
+
+	client, err := osmvmware.VMWareAuth(ctx, a.Server, a.User, a.Password, a.VmwareInsecure)
+	if err != nil {
+		return failed("Failed to authenticate to vCenter "+a.Server+": "+err.Error(), VsphereFacts{})
+	}
+
+	vmpath := ansible.DefaultIfEmpty(a.VddkPath, "/ha-datacenter/vm/") + "/" + a.VmName
+	vm, err := connectivity.CheckVCenterConnectivity(ctx, find.NewFinder(client.Client), vmpath)
+	if err != nil {
+		return failed("Failed to find VM "+a.VmName+": "+err.Error(), VsphereFacts{})
+	}
+
+	vddk := &osmvmware.VddkConfig{
+		VirtualMachine:    vm,
+		SnapshotReference: types.ManagedObjectReference{},
+	}
+
+	facts, err := gatherFacts(ctx, vddk)
+	if err != nil {
+		return failed(err.Error(), facts)
+	}
+
+	// Say it before doing it. A precheck that quietly snapshots a production
+	// VM is a surprise nobody should get from something calling itself a
+	// read-only check.
+	logger.Log.Infof("Taking a VMware snapshot of %s: VDDK cannot read the disks of a "+
+		"powered-on VM without one. It is removed when the inspection finishes.", a.VmName)
+
+	if err := vddk.CreateSnapshot(ctx); err != nil {
+		return failed("Failed to create the snapshot: "+err.Error(), facts)
+	}
+	facts.SnapshotTaken = true
+
+	// Idempotent so it can be called explicitly on the happy path and still be
+	// deferred as a safety net. A fresh context: the deferred call may run
+	// after ctx has timed out, and the snapshot must come off regardless.
+	snapshotRemoved := false
+	removeSnapshot := func() {
+		if snapshotRemoved {
+			return
+		}
+		if err := vddk.RemoveSnapshot(context.Background()); err != nil {
+			logger.Log.Infof("FAILED TO REMOVE SNAPSHOT %s on %s: %v - remove it by hand",
+				vddk.SnapshotReference.Value, a.VmName, err)
+			return
+		}
+		snapshotRemoved = true
+	}
+	defer removeSnapshot()
+
+	paths, sizes, err := snapshotDiskPaths(ctx, vddk)
+	if err != nil {
+		return failed(err.Error(), facts)
+	}
+
+	cfg := &nbdkit.NbdkitConfig{
+		User:         a.User,
+		Password:     a.Password,
+		Server:       a.Server,
+		Libdir:       ansible.DefaultIfEmpty(a.Libdir, "/usr/lib/vmware-vix-disklib"),
+		VmName:       a.VmName,
+		Compression:  ansible.DefaultIfEmpty(a.Compression, "fastlz"),
+		UseSocks:     true,
+		Insecure:     a.VmwareInsecure,
+		CustomPlugin: a.CustomPlugin,
+		VddkConfig:   vddk,
+		Options:      a.NbdkitOptions,
+	}
+
+	uris, stop, err := exportDisks(cfg, paths, sizes)
+	if err != nil {
+		return failed(err.Error(), facts)
+	}
+	// Deferred after removeSnapshot, so LIFO runs it first. That order is
+	// required: nbdkit holds the snapshot disks open, and removing the
+	// snapshot underneath it blocks.
+	defer stop()
+
+	xml, err := runVirtInspector(ctx, uris, a.NoApplications)
+	if err != nil {
+		return failed(err.Error(), facts)
+	}
+
+	// Tear down in order here too, so the response reports what really
+	// happened rather than what is about to happen.
+	stop()
+	removeSnapshot()
+	facts.SnapshotRemoved = snapshotRemoved
+
+	return Response{
+		Msg: fmt.Sprintf("Inspected %s across %d disk(s)", a.VmName, len(uris)),
+		// Nothing persists: the snapshot is gone and nbdkit is stopped.
+		Changed: false,
+		Xml:     xml,
+		Facts:   facts,
+	}
+}
+
+func exitJSON(r Response) {
+	out, err := json.Marshal(r)
+	if err != nil {
+		out = []byte(`{"msg": "invalid response object", "failed": true}`)
+		r.Failed = true
+	}
+	fmt.Println(string(out))
+	if r.Failed {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		exitJSON(failed("No argument file provided", VsphereFacts{}))
+	}
+	text, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		exitJSON(failed("Could not read configuration file: "+os.Args[1], VsphereFacts{}))
+	}
+	var a ModuleArgs
+	if err := json.Unmarshal(text, &a); err != nil {
+		exitJSON(failed("Configuration file not valid JSON: "+os.Args[1], VsphereFacts{}))
+	}
+	for field, v := range map[string]string{
+		"server": a.Server, "user": a.User, "password": a.Password, "vmname": a.VmName,
+	} {
+		if v == "" {
+			exitJSON(failed(field+" is required", VsphereFacts{}))
+		}
+	}
+
+	r, err := moduleutils.GenRandom(8)
+	if err != nil {
+		exitJSON(failed("Failed to generate a log id", VsphereFacts{}))
+	}
+	logger.InitLogger("/tmp/osm-guest-inspect-" + moduleutils.SafeVmName(a.VmName) + "-" + r + ".log")
+
+	exitJSON(run(a))
+}

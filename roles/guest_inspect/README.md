@@ -1,8 +1,8 @@
 # guest_inspect
 
-Opt-in migration precheck. Runs
-[`virt-inspector`](https://libguestfs.org/virt-inspector.1.html) against the NBD
-export of a VM's disks and answers three questions:
+Opt-in migration precheck. Exports a VM's disks with nbdkit, runs
+[`virt-inspector`](https://libguestfs.org/virt-inspector.1.html) across all of
+them, and answers three questions:
 
 - **What are the risks on this guest?** Findings with a severity, a stable code,
   what was observed and what to do about it.
@@ -13,16 +13,45 @@ export of a VM's disks and answers three questions:
 
 **This is not part of the migration path.** Migration wall-clock is what matters
 there, and an inspection pass buys the migration itself nothing. You run this
-deliberately, read the report, and then migrate. It changes nothing on either
-side.
+deliberately, read the report, and then migrate.
 
-## Where it runs
+## It takes a VMware snapshot
 
-On the host that can read the disks — normally the conversion host, with nbdkit
-already serving. It needs `guestfs-tools` installed.
+VDDK cannot read the disks of a powered-on VM without one — every branch of
+`buildNbdkitArgs` passes `snapshot=...`. So this is **not** a zero-impact read:
+creating and removing a snapshot costs IO on the source VM, and removal can
+briefly stun it.
 
-Without `/dev/kvm` the libguestfs appliance runs under TCG emulation and the
-inspection goes from seconds to minutes. The role warns when it detects this.
+The snapshot is always removed, including on the error paths. If removal ever
+fails, the module reports `facts.snapshot_removed: false` and the role prints a
+warning — clear that one by hand before migrating, or the migration will stack
+another snapshot on top of it.
+
+## How it is put together
+
+| Piece | Does what |
+|---|---|
+| `guest_inspect` Go module | One vCenter session: gathers facts, snapshots, exports every disk with nbdkit, runs virt-inspector, tears it all down. Returns raw XML plus facts. |
+| `virt_inspector_report` filter | Turns that XML into findings, estimate and suggested settings. Pure function. |
+| this role | Wires the two together, writes artifacts, renders the summary, publishes to AAP. |
+
+Two things that look like design choices and are actually constraints:
+
+**One module, not "start nbdkit" then "inspect".** nbdkit is started with
+`--exit-with-parent`, so it dies the moment the module that started it returns.
+A module that only started it would leave nothing listening for the next task.
+Owning the whole lifetime in one process also means the snapshot and the nbdkit
+children come down on every path out, rather than leaking on every play that
+fails halfway.
+
+**The module returns XML, not findings.** The rules live in the filter plugin so
+they can be unit-tested against recorded XML with no vCenter, no nbdkit and no
+conversion host — `tests/test_guest_inspect_filter.py` runs in well under a
+second. The rules are the part that keeps changing as you meet new guests.
+
+The module is a standalone binary rather than a `module_dispatcher` symlink
+because it uses `module_utils/nbdkit`, which reaches `module_utils/vmware`,
+which links libnbd through cgo. The dispatcher binary must stay free of that.
 
 ## Firmware: vSphere wins, always
 
@@ -31,58 +60,57 @@ The kit already derives `hw_firmware_type` and `hw_machine_type` from the vSpher
 `SetImageMetadata`. That source is authoritative — it is how the VM is actually
 configured to boot, where an ESP partition on disk is only an inference.
 
-This role **never overrides it**. Pass `guest_inspect_vsphere_firmware` and the
-guest evidence is used purely as a cross-check: a disagreement raises
-`FIRMWARE_DISAGREEMENT`, which usually means a VM that was converted, re-imaged,
-or left with a stale configuration, and is worth a manual look before cutover.
+This role **never overrides it**. The guest evidence is used purely as a
+cross-check: a disagreement raises `FIRMWARE_DISAGREEMENT`, which usually means a
+VM that was converted, re-imaged, or left with a stale configuration.
 
 ## The duration estimate
 
-The estimate is driven by **in-use bytes, not provisioned size**. `nbdcopy` runs
-with `--destination-is-zero`, so what actually gets copied is non-zero data. On
-the lab reference VM that was 5.4 GiB of a 20 GiB disk — estimating from the
+Driven by **in-use bytes, not provisioned size**. `nbdcopy` runs with
+`--destination-is-zero`, so what actually gets copied is non-zero data. On the
+lab reference VM that was 5.4 GiB of a 20 GiB disk — estimating from the
 provisioned size would have been nearly 4x too pessimistic.
 
-The role collects both figures from vCenter itself (`guest_inspect_gather_size`,
-on by default). The in-use figure comes from the guest filesystems via VMware
-Tools, so it needs a powered-on guest with Tools running. When that is not
-available the estimate falls back to provisioned size and **says so in its
-assumptions** rather than quietly producing a confident wrong number.
+The in-use figure comes from the guest filesystems via VMware Tools, so it needs
+a powered-on guest with Tools running. When it is unavailable the estimate falls
+back to provisioned size and **says so in its assumptions** rather than quietly
+producing a confident wrong number.
 
-Two reasons the in-use figure is a floor rather than an exact answer, both
-stated in the report when it is used:
+It is a floor either way, and the report says so when it uses it:
 
 - it excludes swap and anything not mounted;
 - blocks freed but never trimmed are still non-zero, and still get copied.
 
-Default throughput figures come from `PROXY_VM_MIGRATION_PATH.md` section 16 and
-describe one lab on one network. Override them per site with
-`guest_inspect_throughput_mib_s`. The output is a range for a reason.
-
-Note that size collection lives here rather than in `export_metadata`: these are
-vCenter round-trips that only this report consumes, and the migration path is
-kept free of work it has no use for.
+Throughput defaults come from `PROXY_VM_MIGRATION_PATH.md` section 16 and describe
+one lab on one network. Override per site with `guest_inspect_throughput_mib_s`.
 
 ## Usage
 
+Loop it over `vms_list`, the way `gather_guest_metadata.yml` does. Everything
+else comes from variables the collection already defines, or from the module's
+own vCenter session — there is no separate list of disks or NBD URIs to maintain.
+
 ```yaml
-- name: Precheck
+- name: Inspect each VM in vms_list
   ansible.builtin.include_role:
     name: os_migrate.vmware_migration_kit.guest_inspect
-  vars:
-    guest_inspect_vm_name: rhel-9.5-2-2disks
-    guest_inspect_nbd_uris:
-      - "nbd://?socket=/tmp/osm-nbdkit-rhel-9.5-2-2disks-1.sock"
-      - "nbd://?socket=/tmp/osm-nbdkit-rhel-9.5-2-2disks-2.sock"
-    guest_inspect_expected_disk_count: 2
-    guest_inspect_vsphere_firmware: efi
-    guest_inspect_used_bytes: 5798205850
-    guest_inspect_transport: proxy
+  loop: "{{ vms_list }}"
+  loop_control:
+    loop_var: vm_name
 ```
 
-**List every disk.** Inspecting a subset hides whatever is on the others. Set
-`guest_inspect_expected_disk_count` from the disk list `export_metadata` already
-collects and a partial export becomes a visible finding rather than a silent gap.
+Or just run the playbook:
+
+```bash
+ansible-playbook -i inventory.yml \
+  os_migrate.vmware_migration_kit.guest_inspect \
+  -e @secrets.yml -e @vars.yaml
+```
+
+Reused as-is: `vcenter_hostname`, `vcenter_username`, `vcenter_password`,
+`vmware_insecure`, `global_vddk_path`, `libdir`, `transport`,
+`custom_nbdkit_plugin`, `nbdkit_options`, `skip_conversion`, `debug`,
+`os_migrate_vmw_data_dir`.
 
 ## Outputs
 
@@ -127,12 +155,9 @@ precheck as a gate in a workflow.
                "total_seconds": 552, "assumptions": ["..."]},
   "derived":  {"firmware": {"effective": "uefi", "vsphere": "uefi",
                             "guest_evidence": "uefi", "agree": true},
-               "volume_image_properties_set_by_kit": {"hw_firmware_type": "uefi", ...},
-               "suggested_volume_image_properties": {"os_distro": "rhel", ...}},
+               "volume_image_properties_set_by_kit": {"hw_firmware_type": "uefi", "...": "..."},
+               "suggested_volume_image_properties": {"os_distro": "rhel", "...": "..."}},
   "summary":  {"blocker": 0, "warning": 1, "info": 3, "total": 4},
   "ok":       true
 }
 ```
-
-The rules live in `plugins/filter/guest_inspect.py` and are unit-tested against
-recorded XML in `tests/test_guest_inspect_filter.py` — no lab required.

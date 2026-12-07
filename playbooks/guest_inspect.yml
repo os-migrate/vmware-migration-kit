@@ -1,33 +1,28 @@
 ---
-# Guest-level precheck. Run after nbdkit is serving the VM's disks and before
-# the data copy, so a guest that cannot boot on OpenStack is caught in seconds
-# rather than after a multi-hour transfer.
+# Opt-in guest precheck. Shows the risks on each guest, roughly how long it
+# will take, and the settings the operator may want to apply afterwards.
 #
 #   ansible-playbook -i inventory.yml \
 #     os_migrate.vmware_migration_kit.guest_inspect \
 #     -e @secrets.yml -e @vars.yaml
 #
-# In AAP, point a job template at this playbook, put an approval node after it,
-# and let the migration node read guest_inspect_<vm>.derived from the artifacts.
+# Runs on the conversion host, where nbdkit, the VDDK libraries and
+# guestfs-tools are. Not part of the migration path: run it, read the report,
+# then migrate.
+#
+# NOTE: this takes a VMware snapshot of each VM and removes it again. VDDK
+# cannot read the disks of a powered-on VM without one.
+#
+# In AAP, point a job template at this playbook and put an approval node after
+# it; the report reaches downstream nodes as a job artifact.
 - name: Inspect guests before migrating them
   hosts: conversion_host
   gather_facts: true
 
   tasks:
-    - name: Inspect each VM
+    - name: Inspect each VM in vms_list
       ansible.builtin.include_role:
         name: os_migrate.vmware_migration_kit.guest_inspect
-      vars:
-        guest_inspect_vm_name: "{{ vm_name }}"
-        # Collect findings for the whole wave, then fail once at the end.
-        guest_inspect_fail_on_blocker: false
       loop: "{{ vms_list }}"
       loop_control:
         loop_var: vm_name
-
-    - name: Fail when any guest in the wave is not ready
-      ansible.builtin.fail:
-        msg: >-
-          Blocking findings were raised. See the per-VM guest_inspect.json under
-          {{ os_migrate_vmw_data_dir | default('/opt/os-migrate') }}.
-      when: not guest_inspect_report.ok
