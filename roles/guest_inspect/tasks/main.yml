@@ -169,6 +169,12 @@
       blocker_codes: >-
         {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'blocker')
            | map(attribute='code') | list }}
+      warning_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'warning')
+           | map(attribute='code') | list }}
+      info_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'info')
+           | map(attribute='code') | list }}
       snapshot_ok: >-
         {{ (not guest_inspect_result.facts.snapshot_taken | default(false))
            or (guest_inspect_result.facts.snapshot_removed | default(false)) }}
