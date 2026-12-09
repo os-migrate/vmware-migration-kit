@@ -5,11 +5,32 @@
 ══════════════════════════════════════════════════════════════════════════════════════
  MIGRATION PRECHECK — WAVE SUMMARY ({{ rows | length }} VM{{ 's' if rows | length != 1 }})
 ══════════════════════════════════════════════════════════════════════════════════════
- {{ '%-24s' | format('VM') }}{{ '%-14s' | format('OS') }}{{ '%7s' | format('DISKS') }}{{ '%9s' | format('IN USE') }}{{ '%11s' | format('ESTIMATE') }}{{ '%4s' | format('B') }}{{ '%3s' | format('W') }}{{ '%3s' | format('I') }}
+ {{ '%-24s' | format('VM') }}{{ '%-14s' | format('OS') }}{{ '%7s' | format('DISKS') }}{{ '%9s' | format('IN USE') }}{{ '%11s' | format('ESTIMATE') }}{{ '%9s' | format('BLOCKER') }}{{ '%6s' | format('WARN') }}{{ '%6s' | format('INFO') }}
  {{ '-' * 85 }}
 {% for r in rows %}
- {{ '%-24s' | format(r.vm | truncate(23, true, '…')) }}{{ '%-14s' | format(r.os | trim | truncate(13, true, '…')) }}{{ '%7s' | format(r.disks_inspected ~ '/' ~ r.disks_total) }}{{ '%9s' | format((r.used_bytes | int / 1024**3) | round(1) ~ 'G' if r.used_bytes | int > 0 else '?') }}{{ '%11s' | format(r.estimate_human) }}{{ '%4s' | format(r.blocker) }}{{ '%3s' | format(r.warning) }}{{ '%3s' | format(r.info) }}
+ {{ '%-24s' | format(r.vm | truncate(23, true, '…')) }}{{ '%-14s' | format(r.os | trim | truncate(13, true, '…')) }}{{ '%7s' | format(r.disks_inspected ~ '/' ~ r.disks_total) }}{{ '%9s' | format((r.used_bytes | int / 1024**3) | round(1) ~ 'G' if r.used_bytes | int > 0 else '?') }}{{ '%11s' | format(r.estimate_human) }}{{ '%9s' | format(r.blocker) }}{{ '%6s' | format(r.warning) }}{{ '%6s' | format(r.info) }}
 {% endfor %}
+ DISKS is inspected/total. BLOCKER, WARN and INFO count findings by severity;
+ only a blocker means the VM should not be migrated as it stands.
+
+ WHAT THOSE FINDINGS ARE
+{% for r in rows %}
+   {{ r.vm }}
+{% if r.blocker_codes %}
+     blocker  {{ r.blocker_codes | join(', ') }}
+{% endif %}
+{% if r.warning_codes %}
+     warning  {{ r.warning_codes | join(', ') }}
+{% endif %}
+{% if r.info_codes %}
+     info     {{ r.info_codes | join(', ') }}
+{% endif %}
+{% if not (r.blocker_codes or r.warning_codes or r.info_codes) %}
+     nothing to report
+{% endif %}
+{% endfor %}
+ The per-VM output above each table entry explains each code and what to do
+ about it; guest_inspect.json has the same detail per VM.
 ──────────────────────────────────────────────────────────────────────────────────────
 {% if total > 0 %}
  Estimated {{ '%d h %02d min' | format(total // 3600, (total % 3600) // 60) if total >= 5400 else '%d min' | format((total / 60) | round | int) }} in total, if the VMs are migrated one after another.
