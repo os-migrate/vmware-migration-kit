@@ -1,0 +1,34 @@
+{% set rows = wave %}
+{% set total = rows | map(attribute='estimate_seconds') | map('int') | sum %}
+{% set blocked = rows | rejectattr('ok', 'equalto', True) | list %}
+{% set snap_left = rows | rejectattr('snapshot_ok', 'equalto', True) | list %}
+══════════════════════════════════════════════════════════════════════════════════════
+ MIGRATION PRECHECK — WAVE SUMMARY ({{ rows | length }} VM{{ 's' if rows | length != 1 }})
+══════════════════════════════════════════════════════════════════════════════════════
+ {{ '%-24s' | format('VM') }}{{ '%-14s' | format('OS') }}{{ '%7s' | format('DISKS') }}{{ '%9s' | format('IN USE') }}{{ '%11s' | format('ESTIMATE') }}{{ '%4s' | format('B') }}{{ '%3s' | format('W') }}{{ '%3s' | format('I') }}
+ {{ '-' * 85 }}
+{% for r in rows %}
+ {{ '%-24s' | format(r.vm | truncate(23, true, '…')) }}{{ '%-14s' | format(r.os | trim | truncate(13, true, '…')) }}{{ '%7s' | format(r.disks_inspected ~ '/' ~ r.disks_total) }}{{ '%9s' | format((r.used_bytes | int / 1024**3) | round(1) ~ 'G' if r.used_bytes | int > 0 else '?') }}{{ '%11s' | format(r.estimate_human) }}{{ '%4s' | format(r.blocker) }}{{ '%3s' | format(r.warning) }}{{ '%3s' | format(r.info) }}
+{% endfor %}
+──────────────────────────────────────────────────────────────────────────────────────
+{% if total > 0 %}
+ Estimated {{ '%d h %02d min' | format(total // 3600, (total % 3600) // 60) if total >= 5400 else '%d min' | format((total / 60) | round | int) }} in total, if the VMs are migrated one after another.
+ Run them in parallel on separate conversion hosts and the wall-clock is closer to the
+ slowest VM than to this sum.
+{% endif %}
+{% if blocked %}
+
+ {{ blocked | length }} VM{{ 's' if blocked | length != 1 }} with blocking risks:
+{% for r in blocked %}
+   {{ r.vm }} — {{ r.blocker_codes | join(', ') }}
+{% endfor %}
+{% else %}
+ No blocking risks in this wave.
+{% endif %}
+{% if snap_left %}
+
+ SNAPSHOT LEFT BEHIND on {{ snap_left | map(attribute='vm') | join(', ') }}.
+ Remove it before migrating, or the migration stacks another snapshot on top.
+{% endif %}
+ Advisory only. Nothing was changed, and the migrations themselves are unaffected.
+══════════════════════════════════════════════════════════════════════════════════════

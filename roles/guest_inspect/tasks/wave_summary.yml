@@ -1,0 +1,47 @@
+---
+# One table for the whole wave, printed after the per-VM loop.
+#
+# Include it with tasks_from: wave_summary once the loop over vms_list has
+# finished. It reads the guest_inspect_wave fact that tasks/main.yml builds up
+# one row at a time.
+#
+# This is also where a wave fails, rather than inside the loop: aborting on the
+# first bad VM would hide the state of every VM after it, which is the opposite
+# of what a precheck is for.
+
+- name: Skip the wave summary when nothing was inspected
+  ansible.builtin.meta: end_play
+  when: guest_inspect_wave | default([]) | length == 0
+
+- name: Render the wave summary
+  ansible.builtin.set_fact:
+    guest_inspect_wave_summary: "{{ lookup('ansible.builtin.template', 'wave.txt.j2') }}"
+  vars:
+    wave: "{{ guest_inspect_wave }}"
+
+- name: Show the wave summary
+  ansible.builtin.debug:
+    msg: "{{ guest_inspect_wave_summary.split('\n') }}"
+
+- name: Publish the wave summary to AAP/AWX artifacts
+  ansible.builtin.set_stats:
+    data:
+      guest_inspect_wave: "{{ guest_inspect_wave }}"
+    aggregate: true
+    per_host: false
+  when: guest_inspect_set_stats | bool
+
+- name: Fail when any VM in the wave has a blocking risk
+  ansible.builtin.fail:
+    msg: >-
+      {{ guest_inspect_blocked | length }} of {{ guest_inspect_wave | length }}
+      VM(s) have blocking risks:
+      {{ guest_inspect_blocked
+         | map(attribute='vm') | join(', ') }}.
+      See the wave summary above, and the per-VM guest_inspect.json.
+  vars:
+    guest_inspect_blocked: >-
+      {{ guest_inspect_wave | rejectattr('ok', 'equalto', True) | list }}
+  when:
+    - guest_inspect_fail_on_blocker | bool
+    - guest_inspect_blocked | length > 0

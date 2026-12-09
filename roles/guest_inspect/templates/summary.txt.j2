@@ -7,7 +7,11 @@
  {{ d.product_name | default('unknown OS') }} ({{ d.osinfo | default('?') }}), {{ d.arch | default('?') }}
  hostname {{ d.hostname | default('?') }}   root {{ d.root_device | default('?') }}
  firmware {{ d.firmware.effective | upper }} (per {{ d.firmware.source }})
- disks seen: {{ d.disks_detected | join(', ') if d.disks_detected else 'none' }}{% if not d.disk_count_reliable %} (LVM/multipath, count not reliable){% endif %}
+ disks: {{ d.disks_detected | length }} inspected of {{ facts.disk_count | default('?') }} in vCenter{% if d.disks_detected %} ({{ d.disks_detected | join(', ') }}){% endif %}{% if not d.disk_count_reliable %}, LVM/multipath so the count is not reliable{% endif %}
+
+ size: {{ (facts.used_bytes | default(0) | int / 1024**3) | round(1) }} GiB in use of {{ (facts.provisioned_bytes | default(0) | int / 1024**3) | round(1) }} GiB provisioned
+ snapshot: {% if facts.snapshot_taken | default(false) %}{{ 'taken and removed' if facts.snapshot_removed | default(false) else 'TAKEN AND STILL PRESENT - remove it by hand' }}{% else %}none taken{% endif %}
+
 
 
  ESTIMATED DURATION

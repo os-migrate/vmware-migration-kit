@@ -127,15 +127,58 @@ name the module says so and lists both, rather than picking one — set
 
 ## Outputs
 
-| Path | Contents |
-|---|---|
-| `<data_dir>/<vm>/virt-inspector.xml` | Raw virt-inspector output |
-| `<data_dir>/<vm>/guest_inspect.json` | The full report |
+| Where | Contents | Survives AAP? |
+|---|---|---|
+| Job stdout | Per-VM summary, then the wave table | yes |
+| `set_stats` → Artifacts tab | `guest_inspect_<vm>` per VM, `guest_inspect_wave` for the run | yes |
+| `<data_dir>/<vm>/virt-inspector.xml` | Raw virt-inspector output | **no, see below** |
+| `<data_dir>/<vm>/guest_inspect.json` | The full report, including parsed guest detail | **no, see below** |
 
-Also published through `set_stats` as `guest_inspect_<vm_name>`, which puts it in
-the **Artifacts** panel of the AAP/AWX job and hands it to downstream workflow
-nodes. `guest_inspect_fail_on_blocker` is off by default; turn it on to use the
-precheck as a gate in a workflow.
+### The wave table
+
+After the per-VM output, one table covers the whole run — a 50-VM wave is
+otherwise a couple of thousand lines nobody reads:
+
+```
+ VM                      OS              DISKS   IN USE   ESTIMATE   B  W  I
+ -------------------------------------------------------------------------------------
+ rhel-9.4-1              rhel 9.4          1/1     5.2G      9 min   0  1  3
+ rhel-9.5-2-2disks       rhel 9.5          1/2    47.5G     18 min   1  2  2
+──────────────────────────────────────────────────────────────────────────────────────
+ Estimated 28 min in total, if the VMs are migrated one after another.
+ 1 VM with blocking risks:
+   rhel-9.5-2-2disks — DISK_COUNT_MISMATCH
+```
+
+It comes from `tasks_from: wave_summary`, which the playbook includes after the
+loop. Including the role directly in your own play? Call it the same way once
+the loop is done.
+
+### Files do not survive AAP
+
+In AAP/AWX the play runs inside an ephemeral execution environment container.
+`delegate_to: localhost` writes land **inside that container** and are destroyed
+with it, so the XML and JSON are not retrievable after the job unless
+`os_migrate_vmw_data_dir` is backed by something persistent:
+
+- expose a host path — Settings → Job Settings → *Paths to expose to isolated
+  jobs* (`AWX_ISOLATION_SHOW_PATHS`); or
+- add a `volumeMount` for it to your container group's pod spec.
+
+Otherwise rely on stdout and the Artifacts tab, which both survive.
+
+### Artifacts and gating
+
+`set_stats` publishes `guest_inspect_<vm_name>` per VM plus `guest_inspect_wave`
+for the run, which puts them in the **Artifacts** panel and hands them to
+downstream workflow nodes. The parsed guest detail (every package — 447 of them
+on the lab RHEL 9.4 guest, 34 KB against 2.7 KB for the rest) is left out by
+default; set `guest_inspect_set_stats_include_guests: true` if you want it.
+
+`guest_inspect_fail_on_blocker` is off by default. Turn it on to gate an AAP
+workflow: via the playbook it fails **once at the end of the wave**, listing
+every affected VM, rather than aborting on the first one and hiding the state of
+the rest.
 
 ## Findings
 
