@@ -136,21 +136,63 @@
     guest_inspect_summary: "{{ lookup('ansible.builtin.template', 'summary.txt.j2') }}"
   vars:
     report: "{{ guest_inspect_report }}"
+    facts: "{{ guest_inspect_result.facts }}"
     vm: "{{ vm_name }}"
 
 - name: Show the inspection summary
   ansible.builtin.debug:
     msg: "{{ guest_inspect_summary.split('\n') }}"
 
+# One compact row per VM, accumulated across the loop so wave_summary.yml can
+# print a single table at the end. A 50-VM wave is 2000 lines of per-VM output
+# otherwise, which nobody reads.
+- name: Add this VM to the wave summary
+  ansible.builtin.set_fact:
+    guest_inspect_wave: "{{ guest_inspect_wave | default([]) + [guest_inspect_wave_row] }}"
+  vars:
+    guest_inspect_derived: "{{ guest_inspect_report.derived }}"
+    guest_inspect_suggested: "{{ guest_inspect_report.derived.suggested_volume_image_properties }}"
+    guest_inspect_wave_row:
+      vm: "{{ vm_name }}"
+      os: >-
+        {{ (guest_inspect_suggested.os_distro | default('unknown')) ~ ' ' ~
+           (guest_inspect_suggested.os_version | default('')) }}
+      disks_inspected: "{{ guest_inspect_derived.disks_detected | length }}"
+      disks_total: "{{ guest_inspect_result.facts.disk_count | default(0) }}"
+      used_bytes: "{{ guest_inspect_result.facts.used_bytes | default(0) }}"
+      estimate_seconds: "{{ guest_inspect_report.estimate.total_seconds | default(0) }}"
+      estimate_human: "{{ guest_inspect_report.estimate.human | default('n/a') }}"
+      blocker: "{{ guest_inspect_report.summary.blocker }}"
+      warning: "{{ guest_inspect_report.summary.warning }}"
+      info: "{{ guest_inspect_report.summary.info }}"
+      ok: "{{ guest_inspect_report.ok }}"
+      blocker_codes: >-
+        {{ guest_inspect_report.findings | selectattr('severity', 'equalto', 'blocker')
+           | map(attribute='code') | list }}
+      snapshot_ok: >-
+        {{ (not guest_inspect_result.facts.snapshot_taken | default(false))
+           or (guest_inspect_result.facts.snapshot_removed | default(false)) }}
+
 # set_stats puts this in the Artifacts panel of the AAP/AWX job and hands it to
 # every downstream node of the workflow.
+#
+# The "guests" key is dropped by default. It carries every package parsed out
+# of the guest - 447 of them on the lab RHEL 9.4 VM, which is 34 KB of JSON
+# against 2.7 KB for the rest of the report. Multiplied by a migration wave
+# that is a lot of payload in the AWX event database to carry data nobody
+# reads there; the full version is in guest_inspect.json either way.
 - name: Publish the report to AAP/AWX artifacts
   ansible.builtin.set_stats:
     data: >-
       {{ {'guest_inspect_' ~ (vm_name | regex_replace('[^A-Za-z0-9_]', '_')):
-          guest_inspect_report} }}
+          guest_inspect_stats} }}
     aggregate: true
     per_host: false
+  vars:
+    guest_inspect_stats: >-
+      {{ guest_inspect_report if guest_inspect_set_stats_include_guests | bool
+         else guest_inspect_report | dict2items
+              | rejectattr('key', 'equalto', 'guests') | items2dict }}
   when: guest_inspect_set_stats | bool
 
 # Off by default. The role's job is to show the risks, not to decide for you.

@@ -14,7 +14,9 @@
 # cannot read the disks of a powered-on VM without one.
 #
 # In AAP, point a job template at this playbook and put an approval node after
-# it; the report reaches downstream nodes as a job artifact.
+# it; the report reaches downstream nodes as a job artifact. Set
+# fail_on_blocker=true as an extra var to have the wave fail on blocking risks
+# instead of leaving the decision to whoever reads the summary.
 - name: Inspect guests before migrating them
   hosts: conversion_host
   gather_facts: true
@@ -23,6 +25,16 @@
     - name: Inspect each VM in vms_list
       ansible.builtin.include_role:
         name: os_migrate.vmware_migration_kit.guest_inspect
+      vars:
+        # Never abort inside the loop. Stopping at the first bad VM would hide
+        # the state of every VM after it, which is the opposite of what a
+        # precheck is for. The wave fails as a whole below instead.
+        guest_inspect_fail_on_blocker: false
       loop: "{{ vms_list }}"
       loop_control:
         loop_var: vm_name
+
+    - name: Summarise the wave
+      ansible.builtin.include_role:
+        name: os_migrate.vmware_migration_kit.guest_inspect
+        tasks_from: wave_summary

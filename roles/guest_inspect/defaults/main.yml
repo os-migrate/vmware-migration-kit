@@ -59,3 +59,10 @@ guest_inspect_throughput_mib_s: {}
 # Publish the report through set_stats, so it shows up in the AAP/AWX job
 # artifacts panel and reaches downstream workflow nodes.
 guest_inspect_set_stats: true
+
+# Include the parsed guest detail (every package, filesystem and mountpoint) in
+# what set_stats publishes. Off by default: on the lab RHEL 9.4 guest that is
+# 447 packages, 34 KB of JSON against 2.7 KB for the rest of the report, and it
+# all lands in the AWX event database once per VM. The full version is always
+# written to guest_inspect.json regardless.
+guest_inspect_set_stats_include_guests: false
