@@ -43,9 +43,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,6 +59,7 @@ import (
 	"vmware-migration-kit/plugins/module_utils/nbdkit"
 	osmvmware "vmware-migration-kit/plugins/module_utils/vmware"
 
+	"github.com/sirupsen/logrus"
 	"github.com/vmware/govmomi"
 	"github.com/vmware/govmomi/find"
 	"github.com/vmware/govmomi/object"
@@ -347,10 +348,18 @@ func exportDisks(cfg *nbdkit.NbdkitConfig, paths []string, sizes map[string]int6
 
 // runVirtInspector inspects every disk in one call. Passing all of them
 // matters: inspecting a subset silently hides whatever is on the others.
-func runVirtInspector(ctx context.Context, uris []string, noApplications bool) (string, error) {
+//
+// With debug set it adds -v -x, which is what libguestfs troubleshooting
+// actually needs: -v traces the appliance boot and -x every libguestfs call,
+// both on stderr. Stderr is captured either way so a failure reports why
+// rather than just an exit status.
+func runVirtInspector(ctx context.Context, uris []string, noApplications, debug bool) (string, error) {
 	args := []string{"--format=raw"}
 	if noApplications {
 		args = append(args, "--no-applications")
+	}
+	if debug {
+		args = append(args, "-v", "-x")
 	}
 	for _, uri := range uris {
 		args = append(args, "-a", uri)
@@ -361,23 +370,32 @@ func runVirtInspector(ctx context.Context, uris []string, noApplications bool) (
 	// SELinux and permission dance around the appliance.
 	cmd.Env = append(os.Environ(), "LIBGUESTFS_BACKEND=direct")
 
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
 	logger.Log.Infof("Running virt-inspector over %d disk(s)", len(uris))
-	out, err := cmd.Output()
-	if err != nil {
-		stderr := ""
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			stderr = string(ee.Stderr)
-		}
-		return "", fmt.Errorf("virt-inspector failed: %w: %s", err, stderr)
+	err := cmd.Run()
+	if debug && stderr.Len() > 0 {
+		logger.Log.Debugf("virt-inspector stderr:\n%s", stderr.String())
 	}
-	return string(out), nil
+	if err != nil {
+		return "", fmt.Errorf("virt-inspector failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
 }
 
 // run does the work and returns a Response. It never calls os.Exit, because
 // os.Exit skips deferred calls and the snapshot removal and nbdkit teardown
 // are deferred.
 func run(a ModuleArgs) Response {
+	// InitLogger pins InfoLevel, so lift it here or the Debugf calls below
+	// (and virt-inspector's -v -x output) are silently dropped.
+	if a.Debug {
+		logger.Log.SetLevel(logrus.DebugLevel)
+		logger.Log.Debugf("Debug logging enabled for %s", a.VmName)
+	}
+
 	timeout := a.InspectTimeout
 	if timeout <= 0 {
 		timeout = defaultInspectTimeout
@@ -461,7 +479,7 @@ func run(a ModuleArgs) Response {
 	// snapshot underneath it blocks.
 	defer stop()
 
-	xml, err := runVirtInspector(ctx, uris, a.NoApplications)
+	xml, err := runVirtInspector(ctx, uris, a.NoApplications, a.Debug)
 	if err != nil {
 		return failed(err.Error(), facts)
 	}
