@@ -1,0 +1,42 @@
+name: Python Unit Tests
+
+# The Makefile has had a test-pytest target for a long time, but nothing in CI
+# ran it, so a failing Python test could not block a merge. These tests guard
+# behaviour that is otherwise easy to break silently - test_module_args_wired
+# in particular catches Ansible options that are decoded by a Go module and
+# then never read, which has shipped at least once (assumezero).
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  pytest:
+    name: Python Unit Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.12"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run pytest
+        # Uses the Makefile target so CI and a local run cannot drift apart.
+        # It builds its own venv from requirements-tests.txt and removes it
+        # afterwards, so no extra dependency setup belongs here.
+        run: make test-pytest
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
