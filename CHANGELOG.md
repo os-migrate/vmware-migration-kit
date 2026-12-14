@@ -263,3 +263,19 @@ Minor release which removes unused import_image module and fix AEE push
 - Add argument_specs for the prelude role and the custom plugin option
 - Update sanity tests for ansible-core 2.18 and 2.19 and fix non-unique task names for ansible-lint
 - Switch builds to the os-migrate CentOS builder container image
+
+## v2.4.0
+
+- Add migration through a proxy VM in vCenter, authenticating only against the VMware APIs
+- Add setup tasks for the proxy VM and skip the libdir check when the proxy transport is enabled
+- Add guest_inspect: an opt-in migration precheck built on virt-inspector, implemented as a Go module
+- Enable the use of Cloudbase OpenVixDiskLib as a Python nbdkit plugin, and update its repository URL
+- Add a file key and IO buffer parameters for the custom nbdkit plugin
+- Remove the SCSI controller cap so more than 14 disks are supported
+- Skip duplicate backing UUIDs when one is already present
+- Fix the assumeZero option, which was never applied
+- Fix the osm systemd service
+- Fix the VM path and update the migration data report
+- Add a module_args test to catch variables lost between Ansible and the Go modules
+- Fix and enable pytest, and clean up the sanity test exceptions
+- Fix a version mismatch and document the dependency requirements in README.md
