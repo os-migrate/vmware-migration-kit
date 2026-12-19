@@ -143,6 +143,15 @@ type ModuleArgs struct {
 	NbdPort     int    `json:"nbd_port"`
 }
 
+// vmdkRelativePath returns the path part of a VMDK FileName ("[datastore] dir/disk.vmdk").
+func vmdkRelativePath(fileName string) (string, error) {
+	_, rest, ok := strings.Cut(fileName, " ")
+	if !ok || strings.TrimSpace(rest) == "" {
+		return "", fmt.Errorf("unexpected VMDK file name %q: expected \"[datastore] path/disk.vmdk\"", fileName)
+	}
+	return strings.TrimSpace(rest), nil
+}
+
 func (c *MigrationConfig) runV2VConversion(ctx context.Context, path string, volumeIDs []string, multiDisk bool) error {
 	if multiDisk {
 		logger.Log.Infof("Running V2V conversion for multidisk with domain XML: %s", path)
@@ -479,8 +488,12 @@ func (c *MigrationConfig) VMMigration(parentCtx context.Context, runV2V bool) (s
 				var nbdSrv *nbdkit.NbdkitServer
 				if c.LocalDiskPath != "" {
 					logger.Log.Infof("Using local disk path: %s", c.LocalDiskPath)
-					nbdSrv, err = c.NbdkitConfig.RunNbdKitFromLocal(
-						strings.TrimSpace(strings.SplitN(info.FileName, " ", 2)[1]), c.LocalDiskPath)
+					var localPath string
+					localPath, err = vmdkRelativePath(info.FileName)
+					if err != nil {
+						return "", err
+					}
+					nbdSrv, err = c.NbdkitConfig.RunNbdKitFromLocal(localPath, c.LocalDiskPath)
 				} else {
 					nbdSrv, err = c.NbdkitConfig.RunNbdKit(info.FileName)
 				}
