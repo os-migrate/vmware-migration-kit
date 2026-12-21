@@ -56,3 +56,5 @@ plugins/modules/src/proxy_precheck/proxy_precheck.go validate-modules:missing-gp
 plugins/modules/guest_inspect.py validate-modules:missing-gplv3-license
 plugins/modules/src/guest_inspect/guest_inspect.go validate-modules:invalid-extension
 plugins/modules/src/guest_inspect/guest_inspect.go validate-modules:missing-gplv3-license
+plugins/modules/src/migrate/vmdk_path_test.go validate-modules:invalid-extension
+plugins/modules/src/migrate/vmdk_path_test.go validate-modules:missing-gplv3-license
