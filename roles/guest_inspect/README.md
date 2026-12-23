@@ -43,7 +43,7 @@ the same nbdkit NBD URIs, so switching costs nothing but the packages.
 
 | | `virt-inspector` (default) | `virt-v2v-inspector` |
 |---|---|---|
-| Package | `guestfs-tools` | `virt-v2v` **and** `nbdkit-nbd-plugin` |
+| Package | `guestfs-tools` | `virt-v2v` **>= 2.11.6** and `nbdkit-nbd-plugin` |
 | Operating systems reported | all of them | one (`--root`, see `guest_inspect_v2v_root`) |
 | Installed package list | yes | **no** |
 | cloud-init / qemu-guest-agent / VMware-tools rules | run | skipped, and the report says so |
@@ -64,6 +64,27 @@ equivalent for. Those rules are then reported as skipped rather than as passing
 # Better duration estimate, fewer guest rules
 guest_inspect_inspector: virt-v2v-inspector
 ```
+
+### virt-v2v must be 2.11.6 or newer
+
+This is a hard floor, and most conversion hosts do not meet it today. The disks
+only ever exist as nbdkit NBD exports, and `-i disk` only learned to read an
+NBD URI in virt-v2v 2.11.6 — first stable release 2.12.0. Older builds run
+`access()` on the URI, decide it is a missing filename, and fail with:
+
+```
+virt-v2v-inspector: error: access: No such file or directory: nbd+unix:///?socket=...
+```
+
+RHEL 9.4 ships virt-v2v 2.4.0, which is far below this. Both `nbd+unix://` and
+`nbd://` are rejected there — it is not a matter of picking a different URI
+form. The role checks the version before the module touches the source VM and
+fails with an explanation rather than letting that error surface mid-run.
+
+Versions old enough to lack NBD input also predate the January 2026 change that
+added `<root>`, `<mountpoints>` and `<filesystems>` to the output, so they would
+feed the rules a guest with no filesystems at all and raise a spurious
+`DISK_COUNT_MISMATCH`. The version gate closes off both problems at once.
 
 `virt-v2v-inspector` defaults `--root` to `ask`, which would prompt on a
 multi-boot guest and then block until `guest_inspect_timeout` expires, since a

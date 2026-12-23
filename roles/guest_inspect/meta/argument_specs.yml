@@ -79,8 +79,19 @@ argument_specs:
           - V(virt-v2v-inspector) reports one OS and no package list, so those rules are
             skipped, but it measures the allocated bytes of each disk over NBD. That is
             what nbdcopy actually moves, so the duration estimate is far better than the
-            VMware Tools in-use figure. It needs the C(virt-v2v) and C(nbdkit-nbd-plugin)
-            packages on the conversion host.
+            VMware Tools in-use figure. It needs C(virt-v2v) >= 2.11.6 and
+            C(nbdkit-nbd-plugin) on the conversion host.
+          - The version floor is hard. Reading an NBD URI with C(-i disk) arrived in
+            virt-v2v 2.11.6 (2.12.0 stable); older builds, including the 2.4.0 on
+            RHEL 9.4, treat the URI as a filename and fail.
+
+      guest_inspect_v2v_min_version:
+        type: str
+        required: false
+        default: 2.11.6
+        description:
+          - Minimum C(virt-v2v) version accepted when O(guest_inspect_inspector) is
+            V(virt-v2v-inspector). Lower it only for a patched build.
 
       guest_inspect_v2v_root:
         type: str

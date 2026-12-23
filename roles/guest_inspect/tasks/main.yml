@@ -36,12 +36,37 @@
       package on the conversion host.
   when: guest_inspect_version.rc != 0
 
-# virt-v2v hands each NBD URI to nbdkit-nbd-plugin rather than reading it
-# itself, and errors out mid-run if the plugin is absent. Catching it here
-# saves taking a snapshot of the source VM first and then failing.
-- name: Check for nbdkit-nbd-plugin
+# Everything virt-v2v-inspector needs beyond the binary itself. Checked here,
+# before the module takes a snapshot of the source VM, so a host that cannot
+# run it fails without touching the VM at all.
+- name: Check the virt-v2v prerequisites
   when: guest_inspect_inspector == 'virt-v2v-inspector'
   block:
+    # The disks only exist as NBD exports, and reading an NBD URI with -i disk
+    # was added in virt-v2v 2.11.6. Older builds, including the 2.4.0 that
+    # RHEL 9.4 ships, run access() on the URI, treat it as a missing filename
+    # and fail with "access: No such file or directory" - which looks like a
+    # bug in the kit rather than a version floor.
+    - name: Read the virt-v2v version
+      ansible.builtin.set_fact:
+        guest_inspect_v2v_version: >-
+          {{ (guest_inspect_version.stdout | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) | default('', true) }}
+
+    - name: Fail when virt-v2v is too old to read NBD URIs
+      ansible.builtin.fail:
+        msg: >-
+          virt-v2v-inspector on {{ inventory_hostname }} is
+          {{ guest_inspect_v2v_version | default('an unknown version', true) }},
+          which cannot read the nbdkit NBD exports this role produces. Reading
+          an NBD URI with "-i disk" needs virt-v2v 2.11.6 or later (2.12.0 is
+          the first stable release with it). Upgrade virt-v2v, or set
+          guest_inspect_inspector: virt-inspector.
+      when: >-
+        guest_inspect_v2v_version == '' or
+        guest_inspect_v2v_version is version(guest_inspect_v2v_min_version, '<')
+
+    # virt-v2v hands each NBD URI to nbdkit-nbd-plugin rather than reading it
+    # itself, and errors out mid-run if the plugin is absent.
     - name: Probe the nbdkit nbd plugin
       ansible.builtin.command: nbdkit nbd --version
       register: guest_inspect_nbd_plugin

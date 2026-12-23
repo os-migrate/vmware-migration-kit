@@ -939,8 +939,38 @@ def virt_inspector_report(
             )
         )
 
-    _rule_disk_count(primary, expected_disk_count, findings, dialect)
-    _rule_filesystems(primary, conversion_host_distro, findings)
+    # virt-v2v only started reporting root, mountpoints and filesystems in
+    # January 2026. Older output has none of them, which is indistinguishable
+    # from a guest whose disks hold no filesystems - and that would raise a
+    # DISK_COUNT_MISMATCH blocker and a bogus BIOS verdict on a guest that is
+    # perfectly fine. Say what is actually wrong and skip the rules that have
+    # nothing to work on.
+    #
+    # The role cannot reach this: reading an NBD URI needs virt-v2v 2.11.6,
+    # which is newer than the change. A saved file handed straight to the
+    # filter can.
+    truncated = (
+        dialect == V2V_INSPECTION
+        and not primary["filesystems"]
+        and not primary["mountpoints"]
+    )
+    if truncated:
+        findings.append(
+            _finding(
+                WARNING,
+                "INSPECTOR_OUTPUT_TRUNCATED",
+                "This %s output carries no filesystems, mountpoints or root device. "
+                "virt-v2v only began reporting them in 2026-01; %s is older."
+                % (dialect, v2v.get("version") or "the version that produced it"),
+                remediation="Upgrade virt-v2v to 2.11.6 or later, which is required to "
+                "read NBD exports anyway, or use inspector=virt-inspector. The disk, "
+                "OS and firmware rules are skipped until then.",
+                evidence={"version": v2v.get("version")},
+            )
+        )
+    else:
+        _rule_disk_count(primary, expected_disk_count, findings, dialect)
+        _rule_filesystems(primary, conversion_host_distro, findings)
     _rule_packages(primary, findings, dialect)
     _rule_virtio(primary, findings)
     _rule_support_matrix(primary, matrix, findings)
@@ -948,25 +978,43 @@ def virt_inspector_report(
     guest_firmware, firmware_evidence = _detect_firmware(
         primary, v2v["firmware"] if v2v else None
     )
-    _rule_firmware_disagreement(guest_firmware, vsphere_firmware, firmware_evidence, findings)
+    # On truncated output the guest evidence is the absence of an ESP that was
+    # never reported either way, so it is not evidence. Comparing it against
+    # vSphere would manufacture a disagreement out of nothing.
+    if not truncated:
+        _rule_firmware_disagreement(guest_firmware, vsphere_firmware, firmware_evidence,
+                                    findings)
 
     derived = _derive(primary, guest_firmware, firmware_evidence, vsphere_firmware)
     effective = derived["firmware"]["effective"]
-    findings.append(
-        _finding(
-            INFO,
-            "UEFI_FIRMWARE" if effective == "uefi" else "BIOS_FIRMWARE",
-            "Guest boots with %s, according to %s."
-            % (effective.upper(), derived["firmware"]["source"]),
-            remediation=(
-                "The kit sets hw_firmware_type=uefi and hw_machine_type=q35 on the volume "
-                "for you. No action needed."
-                if effective == "uefi"
-                else None
-            ),
-            evidence=firmware_evidence,
+    if truncated and vsphere_firmware is None:
+        # Nothing to go on: no ESP, no packages, no <firmware> element.
+        findings.append(
+            _finding(
+                INFO,
+                "FIRMWARE_UNKNOWN",
+                "Firmware could not be determined: this inspector output carries no "
+                "firmware element and no mountpoints to infer an ESP from.",
+                remediation="Pass vsphere_firmware, which the kit already reads from the "
+                "vSphere VM config and is authoritative anyway.",
+            )
         )
-    )
+    else:
+        findings.append(
+            _finding(
+                INFO,
+                "UEFI_FIRMWARE" if effective == "uefi" else "BIOS_FIRMWARE",
+                "Guest boots with %s, according to %s."
+                % (effective.upper(), derived["firmware"]["source"]),
+                remediation=(
+                    "The kit sets hw_firmware_type=uefi and hw_machine_type=q35 on the "
+                    "volume for you. No action needed."
+                    if effective == "uefi"
+                    else None
+                ),
+                evidence=firmware_evidence,
+            )
+        )
 
     if derived["suggested_volume_image_properties"]:
         findings.append(

@@ -665,3 +665,54 @@ def test_provisioned_basis_reports_no_used_bytes_source(rhel94):
     assert est["basis"] == "provisioned_bytes"
     assert est["copy_bytes"] == 20 * 1024 ** 3
     assert est["copy_bytes_source"] is None
+
+
+# --------------------------------------------------------------------------
+# Old virt-v2v output (real capture from 2.4.0 on RHEL 9.4)
+#
+# Versions this old cannot reach the role - reading an NBD URI needs 2.11.6 -
+# but the filter is pure and anyone can point it at a saved file.
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def v2v_old():
+    return (FIXTURES / "v2v_inspection_rhel92_no_filesystems.xml").read_text()
+
+
+def test_old_v2v_output_is_recognised_not_misread(v2v_old):
+    report = virt_inspector_report(v2v_old, expected_disk_count=1)
+    found = codes(report)
+    assert "INSPECTOR_OUTPUT_TRUNCATED" in found
+    # The whole point: no invented blocker from absent filesystems.
+    assert "DISK_COUNT_MISMATCH" not in found
+    assert report["ok"] is True
+
+
+def test_old_v2v_output_does_not_invent_a_firmware_verdict(v2v_old):
+    found = codes(virt_inspector_report(v2v_old))
+    assert "FIRMWARE_UNKNOWN" in found
+    assert "BIOS_FIRMWARE" not in found
+    assert "FIRMWARE_DISAGREEMENT" not in found
+
+
+def test_old_v2v_output_defers_to_vsphere_firmware(v2v_old):
+    report = virt_inspector_report(v2v_old, vsphere_firmware="efi")
+    assert report["derived"]["firmware"]["effective"] == "uefi"
+    assert "UEFI_FIRMWARE" in codes(report)
+    assert "FIRMWARE_UNKNOWN" not in codes(report)
+    # No manufactured disagreement against evidence that does not exist.
+    assert "FIRMWARE_DISAGREEMENT" not in codes(report)
+
+
+def test_old_v2v_output_still_yields_sizes_and_os(v2v_old):
+    """The parts that are present are still usable."""
+    report = virt_inspector_report(v2v_old)
+    assert report["disks"][0]["allocated"] == 1457348608
+    assert report["disks"][0]["boot_order"] is None  # added after this version
+    assert report["estimate"]["copy_bytes"] == 1457348608
+    assert report["derived"]["suggested_volume_image_properties"]["os_version"] == "9.2"
+
+
+def test_current_v2v_output_is_not_flagged_as_truncated(v2v_rhel94):
+    assert "INSPECTOR_OUTPUT_TRUNCATED" not in codes(virt_inspector_report(v2v_rhel94))

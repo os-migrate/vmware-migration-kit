@@ -92,9 +92,14 @@ options:
         per-disk virtual and allocated sizes. The allocated figure is measured over NBD
         C(base:allocation), so it is the number of bytes C(nbdcopy) will move, and makes a
         far better duration estimate than the VMware Tools in-use figure.
-      - C(virt-v2v-inspector) additionally requires the C(virt-v2v) and
-        C(nbdkit-nbd-plugin) packages, because virt-v2v proxies each NBD URI through the
+      - C(virt-v2v-inspector) additionally requires C(virt-v2v) B(2.11.6 or newer) and the
+        C(nbdkit-nbd-plugin) package, because virt-v2v proxies each NBD URI through the
         latter.
+      - The version floor is hard. The disks exist only as nbdkit NBD exports, and reading
+        an NBD URI with C(-i disk) arrived in virt-v2v 2.11.6 (2.12.0 stable). Older
+        builds, including the 2.4.0 on RHEL 9.4, treat the URI as a filename and fail with
+        C(access: No such file or directory). The C(guest_inspect) role checks this before
+        calling the module; a standalone caller should check it too.
     type: str
     choices: [virt-inspector, virt-v2v-inspector]
     default: virt-inspector
@@ -129,7 +134,7 @@ options:
 requirements:
   - nbdkit with the VDDK plugin
   - guestfs-tools (virt-inspector), when O(inspector) is C(virt-inspector)
-  - virt-v2v and nbdkit-nbd-plugin, when O(inspector) is C(virt-v2v-inspector)
+  - virt-v2v >= 2.11.6 and nbdkit-nbd-plugin, when O(inspector) is C(virt-v2v-inspector)
 notes:
   - Runs on the conversion host.
   - Takes and removes a VMware snapshot of the source VM.
