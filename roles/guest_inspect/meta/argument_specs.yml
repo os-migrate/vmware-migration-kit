@@ -67,6 +67,31 @@ argument_specs:
         required: false
         description: Where the XML and JSON artifacts are written on the controller.
 
+      guest_inspect_inspector:
+        type: str
+        required: false
+        default: virt-inspector
+        choices: [virt-inspector, virt-v2v-inspector]
+        description:
+          - Which inspector to run over the nbdkit exports.
+          - V(virt-inspector) reports every OS it finds plus the installed package list,
+            which the cloud-init, qemu-guest-agent and VMware-tools rules need.
+          - V(virt-v2v-inspector) reports one OS and no package list, so those rules are
+            skipped, but it measures the allocated bytes of each disk over NBD. That is
+            what nbdcopy actually moves, so the duration estimate is far better than the
+            VMware Tools in-use figure. It needs the C(virt-v2v) and C(nbdkit-nbd-plugin)
+            packages on the conversion host.
+
+      guest_inspect_v2v_root:
+        type: str
+        required: false
+        default: first
+        description:
+          - Passed to C(virt-v2v-inspector) as C(--root). Ignored by C(virt-inspector).
+          - Its own default is C(ask), which would prompt on a multi-boot guest and then
+            block until O(guest_inspect_timeout) expired, since a module has no terminal.
+          - Accepts C(first), C(single), or a device such as C(/dev/sda2).
+
       guest_inspect_no_applications:
         type: bool
         required: false
@@ -74,6 +99,8 @@ argument_specs:
         description:
           - Skip the guest package list for speed, at the cost of the cloud-init,
             qemu-guest-agent and VMware-tools rules.
+          - Ignored when O(guest_inspect_inspector) is V(virt-v2v-inspector), which has no
+            package list to skip.
 
       guest_inspect_fail_on_blocker:
         type: bool

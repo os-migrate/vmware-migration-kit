@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  virt-v2v-inspector output for the same lab VM as
+  virt_inspector_rhel94_uefi.xml, so the two dialects can be compared directly
+  in the tests.
+
+  Element order and naming follow virt-v2v's inspector/create_inspector_xml.ml.
+  The differences from virt-inspector that the filter has to cope with are all
+  here:
+
+    - root element is <v2v-inspection>, not <operatingsystems>
+    - <disks> carries virtual-size and allocated, which virt-inspector has no
+      equivalent for. allocated is measured over NBD base:allocation, so it is
+      what nbdcopy will actually move: 5.4 GiB of a 20 GiB VM.
+    - <firmware type='uefi'/> sits outside <operatingsystem>
+    - there is no <applications> element at all, and no <hostname>
+    - exactly one <operatingsystem>, by construction
+
+  Two disks are exported. Only the first carries filesystems, which is the
+  real lab case and makes the disk-count rule fire the same way it does for
+  the virt-inspector fixture.
+-->
+<v2v-inspection>
+  <program>virt-v2v-inspector</program>
+  <package>virt-v2v</package>
+  <version>2.7.1</version>
+  <disks>
+    <disk index='0'>
+      <virtual-size>17179869184</virtual-size>
+      <allocated estimated='true'>5798205850</allocated>
+      <boot-order>1</boot-order>
+    </disk>
+    <disk index='1'>
+      <virtual-size>4294967296</virtual-size>
+      <allocated estimated='true'>45131520</allocated>
+      <boot-order>2</boot-order>
+    </disk>
+  </disks>
+  <firmware type='uefi'/>
+  <operatingsystem>
+    <name>linux</name>
+    <distro>rhel</distro>
+    <osinfo>rhel9.4</osinfo>
+    <arch>x86_64</arch>
+    <major_version>9</major_version>
+    <minor_version>4</minor_version>
+    <package_format>rpm</package_format>
+    <package_management>dnf</package_management>
+    <product_name>Red Hat Enterprise Linux 9.4 (Plow)</product_name>
+    <root>/dev/sda4</root>
+    <mountpoints>
+      <mountpoint dev="/dev/sda4">/</mountpoint>
+      <mountpoint dev="/dev/sda3">/boot</mountpoint>
+      <mountpoint dev="/dev/sda2">/boot/efi</mountpoint>
+    </mountpoints>
+    <filesystems>
+      <filesystem dev="/dev/sda2">
+        <type>vfat</type>
+        <uuid>7B77-95E7</uuid>
+      </filesystem>
+      <filesystem dev="/dev/sda3">
+        <type>xfs</type>
+        <label>boot</label>
+        <uuid>220c8d2c-75fb-493e-9c57-881b87fb0ba5</uuid>
+      </filesystem>
+      <filesystem dev="/dev/sda4">
+        <type>xfs</type>
+        <label>root</label>
+        <uuid>bd68c799-a267-4020-a22d-42d3d43b8175</uuid>
+      </filesystem>
+    </filesystems>
+  </operatingsystem>
+</v2v-inspection>

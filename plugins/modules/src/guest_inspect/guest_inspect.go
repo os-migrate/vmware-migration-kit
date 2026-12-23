@@ -15,9 +15,20 @@
  *
  */
 
-// guest_inspect exports a VM's disks with nbdkit and runs virt-inspector
+// guest_inspect exports a VM's disks with nbdkit and runs an inspector
 // against them, returning the raw XML together with the vSphere facts that
 // only a vCenter session can supply.
+//
+// Two inspectors are supported, over the same exports:
+//
+//	virt-inspector      guestfs-tools. Reports every OS it finds, and the
+//	                    installed package list, which the cloud-init,
+//	                    qemu-guest-agent and VMware-tools rules need.
+//	virt-v2v-inspector  virt-v2v. Reports one OS and no packages, but adds
+//	                    per-disk virtual and *allocated* sizes, the latter
+//	                    measured over NBD base:allocation. That is the real
+//	                    figure nbdcopy will move, so it beats the VMware
+//	                    Tools in-use estimate the facts carry.
 //
 // Why one module rather than "start nbdkit" plus "inspect":
 // buildNbdkitArgs passes --exit-with-parent, so nbdkit dies with the process
@@ -73,6 +84,21 @@ import (
 // is generous.
 const defaultInspectTimeout = 1800
 
+// The inspectors this module knows how to drive.
+const (
+	inspectorVirtInspector = "virt-inspector"
+	inspectorV2vInspector  = "virt-v2v-inspector"
+)
+
+// defaultV2vRoot is passed to virt-v2v-inspector as --root.
+//
+// Its own default is "ask", which prompts on a guest with more than one root
+// filesystem. There is no terminal on the other end of an Ansible module, so
+// that would sit there until inspect_timeout expired. "first" keeps it
+// non-interactive; a dual-boot guest is then reported one OS short, which the
+// filter flags rather than hides.
+const defaultV2vRoot = "first"
+
 // ModuleArgs are the Ansible module arguments. The names match the existing
 // migrate module so the role can reuse the variables it already has.
 type ModuleArgs struct {
@@ -89,6 +115,8 @@ type ModuleArgs struct {
 	NoApplications bool                   `json:"no_applications"`
 	InspectTimeout int                    `json:"inspect_timeout"`
 	Debug          bool                   `json:"debug"`
+	Inspector      string                 `json:"inspector"`
+	V2vRoot        string                 `json:"v2v_root"`
 }
 
 // DiskFact is what vCenter knows about one disk.
@@ -120,12 +148,17 @@ type VsphereFacts struct {
 }
 
 // Response is the Ansible module result.
+//
+// Inspector is echoed back because the two tools produce different XML
+// dialects, and the filter needs to know which one it was handed without
+// sniffing the document.
 type Response struct {
-	Msg     string       `json:"msg"`
-	Changed bool         `json:"changed"`
-	Failed  bool         `json:"failed"`
-	Xml     string       `json:"xml"`
-	Facts   VsphereFacts `json:"facts"`
+	Msg       string       `json:"msg"`
+	Changed   bool         `json:"changed"`
+	Failed    bool         `json:"failed"`
+	Xml       string       `json:"xml"`
+	Inspector string       `json:"inspector"`
+	Facts     VsphereFacts `json:"facts"`
 }
 
 func failed(msg string, facts VsphereFacts) Response {
@@ -346,26 +379,63 @@ func exportDisks(cfg *nbdkit.NbdkitConfig, paths []string, sizes map[string]int6
 	return uris, stop, nil
 }
 
-// runVirtInspector inspects every disk in one call. Passing all of them
-// matters: inspecting a subset silently hides whatever is on the others.
+// buildInspectorArgs returns the argv for one inspector over every disk.
 //
-// With debug set it adds -v -x, which is what libguestfs troubleshooting
-// actually needs: -v traces the appliance boot and -x every libguestfs call,
-// both on stderr. Stderr is captured either way so a failure reports why
-// rather than just an exit status.
-func runVirtInspector(ctx context.Context, uris []string, noApplications, debug bool) (string, error) {
-	args := []string{"--format=raw"}
-	if noApplications {
-		args = append(args, "--no-applications")
-	}
-	if debug {
-		args = append(args, "-v", "-x")
-	}
-	for _, uri := range uris {
-		args = append(args, "-a", uri)
+// Passing all of them in a single call matters for both tools: inspecting a
+// subset silently hides whatever is on the others.
+//
+// With debug set both tools get -v -x, which is what libguestfs
+// troubleshooting actually needs: -v traces the appliance boot and -x every
+// libguestfs call, both on stderr.
+//
+// Kept separate from runInspector so the argv can be unit-tested without a
+// conversion host.
+func buildInspectorArgs(tool string, uris []string, noApplications, debug bool, v2vRoot string) []string {
+	var args []string
+
+	switch tool {
+	case inspectorV2vInspector:
+		// -i disk takes the disks as positional arguments, and accepts an NBD
+		// URI for each: virt-v2v runs them through nbdkit-nbd-plugin. -if raw
+		// says what nbdkit is already exporting, which saves a format probe
+		// over the wire.
+		//
+		// There is no --no-applications here because virt-v2v-inspector never
+		// emits an application list at all; the caller's flag is ignored
+		// rather than translated, and the filter says so in the report.
+		args = append(args, "-i", "disk", "-if", "raw")
+		args = append(args, "--root", ansible.DefaultIfEmpty(v2vRoot, defaultV2vRoot))
+		if debug {
+			args = append(args, "-v", "-x")
+		}
+		args = append(args, uris...)
+		// Explicit, though stdout is also the default.
+		args = append(args, "-O", "-")
+
+	default:
+		args = append(args, "--format=raw")
+		if noApplications {
+			args = append(args, "--no-applications")
+		}
+		if debug {
+			args = append(args, "-v", "-x")
+		}
+		for _, uri := range uris {
+			args = append(args, "-a", uri)
+		}
 	}
 
-	cmd := exec.CommandContext(ctx, "virt-inspector", args...)
+	return args
+}
+
+// runInspector inspects every disk in one call with the requested tool.
+//
+// Stderr is captured either way so a failure reports why rather than just an
+// exit status.
+func runInspector(ctx context.Context, tool string, uris []string, noApplications, debug bool, v2vRoot string) (string, error) {
+	args := buildInspectorArgs(tool, uris, noApplications, debug, v2vRoot)
+
+	cmd := exec.CommandContext(ctx, tool, args...)
 	// Talk to qemu directly rather than through libvirt, which avoids the
 	// SELinux and permission dance around the appliance.
 	cmd.Env = append(os.Environ(), "LIBGUESTFS_BACKEND=direct")
@@ -374,13 +444,13 @@ func runVirtInspector(ctx context.Context, uris []string, noApplications, debug 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	logger.Log.Infof("Running virt-inspector over %d disk(s)", len(uris))
+	logger.Log.Infof("Running %s over %d disk(s)", tool, len(uris))
 	err := cmd.Run()
 	if debug && stderr.Len() > 0 {
-		logger.Log.Debugf("virt-inspector stderr:\n%s", stderr.String())
+		logger.Log.Debugf("%s stderr:\n%s", tool, stderr.String())
 	}
 	if err != nil {
-		return "", fmt.Errorf("virt-inspector failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("%s failed: %w: %s", tool, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.String(), nil
 }
@@ -394,6 +464,12 @@ func run(a ModuleArgs) Response {
 	if a.Debug {
 		logger.Log.SetLevel(logrus.DebugLevel)
 		logger.Log.Debugf("Debug logging enabled for %s", a.VmName)
+	}
+
+	tool := ansible.DefaultIfEmpty(a.Inspector, inspectorVirtInspector)
+	if a.NoApplications && tool == inspectorV2vInspector {
+		logger.Log.Infof("no_applications is ignored with %s: it never reports an "+
+			"application list, so the package rules cannot run either way", tool)
 	}
 
 	timeout := a.InspectTimeout
@@ -479,7 +555,7 @@ func run(a ModuleArgs) Response {
 	// snapshot underneath it blocks.
 	defer stop()
 
-	xml, err := runVirtInspector(ctx, uris, a.NoApplications, a.Debug)
+	xml, err := runInspector(ctx, tool, uris, a.NoApplications, a.Debug, a.V2vRoot)
 	if err != nil {
 		return failed(err.Error(), facts)
 	}
@@ -491,11 +567,12 @@ func run(a ModuleArgs) Response {
 	facts.SnapshotRemoved = snapshotRemoved
 
 	return Response{
-		Msg: fmt.Sprintf("Inspected %s across %d disk(s)", a.VmName, len(uris)),
+		Msg: fmt.Sprintf("Inspected %s across %d disk(s) with %s", a.VmName, len(uris), tool),
 		// Nothing persists: the snapshot is gone and nbdkit is stopped.
-		Changed: false,
-		Xml:     xml,
-		Facts:   facts,
+		Changed:   false,
+		Xml:       xml,
+		Inspector: tool,
+		Facts:     facts,
 	}
 }
 
@@ -530,6 +607,15 @@ func main() {
 		if v == "" {
 			exitJSON(failed(field+" is required", VsphereFacts{}))
 		}
+	}
+	// Reject an unknown inspector here rather than letting exec.Command fail
+	// with "executable file not found", which reads like a missing package
+	// when it is really a typo in the playbook.
+	switch a.Inspector {
+	case "", inspectorVirtInspector, inspectorV2vInspector:
+	default:
+		exitJSON(failed(fmt.Sprintf("inspector must be %q or %q, got %q",
+			inspectorVirtInspector, inspectorV2vInspector, a.Inspector), VsphereFacts{}))
 	}
 
 	r, err := moduleutils.GenRandom(8)

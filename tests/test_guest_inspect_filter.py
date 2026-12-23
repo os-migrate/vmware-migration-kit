@@ -34,6 +34,27 @@ def rhel94():
     return (FIXTURES / "virt_inspector_rhel94_uefi.xml").read_text()
 
 
+@pytest.fixture()
+def v2v_rhel94():
+    """virt-v2v-inspector output for the same guest as the rhel94 fixture."""
+    return (FIXTURES / "v2v_inspection_rhel94_uefi.xml").read_text()
+
+
+def minimal_v2v(body="", disks="", firmware=""):
+    return (
+        "<v2v-inspection>"
+        "<program>virt-v2v-inspector</program><package>virt-v2v</package>"
+        "<version>2.7.1</version>"
+        + disks
+        + firmware
+        + "<operatingsystem>"
+        "<name>linux</name><distro>rhel</distro><arch>x86_64</arch>"
+        "<major_version>9</major_version><root>/dev/sda1</root>"
+        + body
+        + "</operatingsystem></v2v-inspection>"
+    )
+
+
 def minimal(body, apps="<applications/>"):
     return (
         "<operatingsystems><operatingsystem>"
@@ -437,3 +458,210 @@ def test_guest_filesystem_source_states_that_it_is_a_floor(rhel94):
 def test_unknown_source_adds_no_caveat(rhel94):
     est = virt_inspector_report(rhel94, used_bytes=5 * 1024 ** 3)["estimate"]
     assert not any("swap" in a for a in est["assumptions"])
+
+
+# --------------------------------------------------------------------------
+# virt-v2v-inspector dialect
+#
+# Same guest, different tool. These pin the three things that differ: the
+# dialect is detected rather than declared, the measured allocated size beats
+# the VMware Tools floor, and the absent package list is reported as absent
+# rather than as a clean result.
+# --------------------------------------------------------------------------
+
+
+def test_v2v_dialect_is_detected_from_the_root_element(v2v_rhel94):
+    report = virt_inspector_report(v2v_rhel94)
+    assert report["inspector"] == "virt-v2v-inspector"
+
+
+def test_virt_inspector_dialect_is_still_detected(rhel94):
+    assert virt_inspector_report(rhel94)["inspector"] == "virt-inspector"
+
+
+def test_v2v_parses_the_same_guest_facts_as_virt_inspector(v2v_rhel94, rhel94):
+    """The OS fields are named identically in both dialects, so they must agree."""
+    v2v = virt_inspector_report(v2v_rhel94)["derived"]
+    legacy = virt_inspector_report(rhel94)["derived"]
+    for key in ("arch", "product_name", "root_device", "osinfo"):
+        assert v2v[key] == legacy[key], key
+    assert v2v["suggested_volume_image_properties"]["os_distro"] == "rhel"
+    assert v2v["suggested_volume_image_properties"]["os_version"] == "9.4"
+
+
+def test_v2v_disks_are_exposed_with_virtual_and_allocated_sizes(v2v_rhel94):
+    disks = virt_inspector_report(v2v_rhel94)["disks"]
+    assert [d["index"] for d in disks] == [0, 1]
+    assert [d["virtual_size"] for d in disks] == [17179869184, 4294967296]
+    assert [d["allocated"] for d in disks] == [5798205850, 45131520]
+    assert all(d["allocated_estimated"] for d in disks)
+    assert [d["boot_order"] for d in disks] == [1, 2]
+
+
+def test_virt_inspector_reports_no_disks(rhel94):
+    assert virt_inspector_report(rhel94)["disks"] == []
+
+
+def test_allocated_size_drives_the_estimate(v2v_rhel94):
+    est = virt_inspector_report(v2v_rhel94)["estimate"]
+    assert est["available"] is True
+    assert est["basis"] == "used_bytes"
+    # 5798205850 + 45131520, the sum of the allocated extents.
+    expected = (5798205850 + 45131520) / float(1024 ** 2) / est["throughput_mib_s"]
+    assert est["copy_seconds"] == int(expected)
+
+
+def test_measured_allocation_beats_the_vmware_tools_floor(v2v_rhel94):
+    """The caller's used_bytes is a floor; allocated is measured. Measured wins."""
+    est = virt_inspector_report(
+        v2v_rhel94, used_bytes=999, used_bytes_source="guest_filesystems"
+    )["estimate"]
+    caveat = " ".join(est["assumptions"])
+    assert "base:allocation" in caveat
+    assert "swap" not in caveat
+    assert est["copy_seconds"] > 0
+
+
+def test_virtual_size_fills_in_a_missing_provisioned_size(v2v_rhel94):
+    """vCenter is equally authoritative, so it is only a fallback."""
+    disks = "<disks><disk index='0'><virtual-size>21474836480</virtual-size></disk></disks>"
+    report = virt_inspector_report(minimal_v2v(disks=disks))
+    est = report["estimate"]
+    assert est["basis"] == "provisioned_bytes"
+    assert "20.0 GiB" in " ".join(est["assumptions"])
+
+    # Caller-supplied value is not overwritten.
+    est2 = virt_inspector_report(
+        minimal_v2v(disks=disks), provisioned_bytes=10 * 1024 ** 3
+    )["estimate"]
+    assert "10.0 GiB" in " ".join(est2["assumptions"])
+
+
+def test_missing_allocated_falls_back_rather_than_summing_nothing(v2v_rhel94):
+    """get_disk_allocated returns nothing when the NBD server has no base:allocation."""
+    disks = "<disks><disk index='0'><virtual-size>21474836480</virtual-size></disk></disks>"
+    est = virt_inspector_report(
+        minimal_v2v(disks=disks), used_bytes=5 * 1024 ** 3,
+        used_bytes_source="guest_filesystems",
+    )["estimate"]
+    assert est["basis"] == "used_bytes"
+    assert "swap" in " ".join(est["assumptions"])
+
+
+def test_absent_package_list_points_at_the_right_fix(v2v_rhel94):
+    """Telling a v2v user to drop --no-applications would send them nowhere."""
+    finding = by_code(virt_inspector_report(v2v_rhel94), "PACKAGE_RULES_SKIPPED")
+    assert "does not report installed packages" in finding["message"]
+    assert "inspector=virt-inspector" in finding["remediation"]
+    assert "--no-applications" not in finding["remediation"]
+
+
+def test_v2v_does_not_claim_cloud_init_is_missing(v2v_rhel94):
+    """No package list means unknown, not absent."""
+    found = codes(virt_inspector_report(v2v_rhel94))
+    assert "NO_CLOUD_INIT" not in found
+    assert "NO_QEMU_GA" not in found
+    assert "VMWARE_TOOLS_PRESENT" not in found
+
+
+def test_no_applications_flag_keeps_its_own_message(rhel94):
+    stripped = rhel94.replace("<applications>", "<nope>").replace("</applications>", "</nope>")
+    finding = by_code(virt_inspector_report(stripped), "PACKAGE_RULES_SKIPPED")
+    assert "--no-applications" in finding["remediation"]
+
+
+def test_v2v_firmware_element_is_used_as_the_guest_evidence(v2v_rhel94):
+    report = virt_inspector_report(v2v_rhel94)
+    assert report["derived"]["firmware"]["guest_evidence"] == "uefi"
+    assert by_code(report, "UEFI_FIRMWARE")["evidence"]["inspector_firmware"] == "uefi"
+
+
+def test_v2v_firmware_overrides_the_esp_inference():
+    """A BIOS verdict from virt-v2v wins over an ESP mountpoint."""
+    body = (
+        "<mountpoints><mountpoint dev='/dev/sda1'>/boot/efi</mountpoint></mountpoints>"
+        "<filesystems><filesystem dev='/dev/sda1'><type>vfat</type></filesystem></filesystems>"
+    )
+    report = virt_inspector_report(
+        minimal_v2v(body=body, firmware="<firmware type='bios'/>")
+    )
+    firmware = report["derived"]["firmware"]
+    assert firmware["guest_evidence"] == "bios"
+    assert firmware["effective"] == "bios"
+    assert "BIOS_FIRMWARE" in codes(report)
+    # The inference is still reported, so a surprising verdict can be checked.
+    assert by_code(report, "BIOS_FIRMWARE")["evidence"]["inferred_from_disk"] == "uefi"
+
+
+def test_vsphere_still_wins_over_the_v2v_firmware_element(v2v_rhel94):
+    report = virt_inspector_report(v2v_rhel94, vsphere_firmware="bios")
+    assert report["derived"]["firmware"]["effective"] == "bios"
+    assert report["derived"]["firmware"]["source"] == "vsphere config.firmware"
+    assert "FIRMWARE_DISAGREEMENT" in codes(report)
+
+
+def test_v2v_warns_that_only_one_root_was_considered(v2v_rhel94):
+    finding = by_code(virt_inspector_report(v2v_rhel94), "SINGLE_ROOT_ASSUMED")
+    assert finding["severity"] == "info"
+    assert finding["evidence"]["root"] == "/dev/sda4"
+
+
+def test_virt_inspector_does_not_warn_about_single_root(rhel94):
+    assert "SINGLE_ROOT_ASSUMED" not in codes(virt_inspector_report(rhel94))
+
+
+def test_v2v_disk_count_mismatch_still_blocks(v2v_rhel94):
+    """Filesystems are reported the same way, so the rule is unchanged."""
+    report = virt_inspector_report(v2v_rhel94, expected_disk_count=2)
+    assert "DISK_COUNT_MISMATCH" in codes(report)
+    assert report["ok"] is False
+
+
+def test_v2v_btrfs_rule_still_fires():
+    body = (
+        "<filesystems><filesystem dev='/dev/sda1'><type>btrfs</type></filesystem></filesystems>"
+    )
+    report = virt_inspector_report(minimal_v2v(body=body), conversion_host_distro="centos")
+    assert "FS_UNSUPPORTED_ON_CONVERSION_HOST" in codes(report)
+
+
+def test_v2v_with_no_operating_system_is_a_blocker():
+    xml = "<v2v-inspection><program>virt-v2v-inspector</program></v2v-inspection>"
+    report = virt_inspector_report(xml)
+    assert report["ok"] is False
+    assert "virt-v2v-inspector found no operating system" in by_code(
+        report, "NO_OS_DETECTED"
+    )["message"]
+    assert report["inspector"] == "virt-v2v-inspector"
+
+
+def test_disk_count_message_names_the_tool_that_ran(v2v_rhel94, rhel94):
+    v2v = by_code(virt_inspector_report(v2v_rhel94, expected_disk_count=2),
+                  "DISK_COUNT_MISMATCH")
+    assert v2v["message"].startswith("virt-v2v-inspector saw")
+    # "-a" is virt-inspector syntax; v2v takes the disks positionally.
+    assert "-a" not in v2v["remediation"]
+
+    legacy = by_code(virt_inspector_report(rhel94, expected_disk_count=2),
+                     "DISK_COUNT_MISMATCH")
+    assert legacy["message"].startswith("virt-inspector saw")
+
+
+def test_estimate_reports_the_bytes_it_used(rhel94):
+    est = virt_inspector_report(rhel94, used_bytes=5 * 1024 ** 3,
+                                used_bytes_source="guest_filesystems")["estimate"]
+    assert est["copy_bytes"] == 5 * 1024 ** 3
+    assert est["copy_bytes_source"] == "guest_filesystems"
+
+
+def test_estimate_copy_bytes_follows_the_allocated_sum(v2v_rhel94):
+    est = virt_inspector_report(v2v_rhel94, used_bytes=1)["estimate"]
+    assert est["copy_bytes"] == 5798205850 + 45131520
+    assert est["copy_bytes_source"] == "nbd_allocation"
+
+
+def test_provisioned_basis_reports_no_used_bytes_source(rhel94):
+    est = virt_inspector_report(rhel94, provisioned_bytes=20 * 1024 ** 3)["estimate"]
+    assert est["basis"] == "provisioned_bytes"
+    assert est["copy_bytes"] == 20 * 1024 ** 3
+    assert est["copy_bytes_source"] is None

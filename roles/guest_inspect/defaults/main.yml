@@ -30,9 +30,30 @@ guest_inspect_output_dir: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate
 # ---------------------------------------------------------------------------
 # Specific to the precheck
 # ---------------------------------------------------------------------------
+# Which inspector to run over the nbdkit exports.
+#
+#   virt-inspector      guestfs-tools. Reports every OS on the disks and the
+#                       installed package list, so the cloud-init,
+#                       qemu-guest-agent and VMware-tools rules can run.
+#   virt-v2v-inspector  virt-v2v. No package list and one OS only, so those
+#                       rules are skipped - but it measures the allocated
+#                       bytes of each disk over NBD, which is what nbdcopy
+#                       will actually move, and gives a far better duration
+#                       estimate than the VMware Tools in-use figure.
+#
+# Needs nbdkit-nbd-plugin on the conversion host: virt-v2v proxies each NBD
+# URI through it.
+guest_inspect_inspector: virt-inspector
+
+# --root for virt-v2v-inspector. Its own default is "ask", which would prompt
+# on a multi-boot guest and then sit there until the timeout, since no module
+# has a terminal attached. Accepts first, single, or a device like /dev/sda2.
+guest_inspect_v2v_root: first
+
 # Skip the guest package list. Faster on a guest with many packages (the lab
 # RHEL 9.4 guest has 447 RPMs), at the cost of the cloud-init, guest-agent and
-# VMware-tools rules.
+# VMware-tools rules. Ignored by virt-v2v-inspector, which has no package list
+# to skip.
 guest_inspect_no_applications: false
 
 # Whether a blocking finding should fail the play. Off by default: the job of
