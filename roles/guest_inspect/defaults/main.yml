@@ -30,9 +30,37 @@ guest_inspect_output_dir: "{{ os_migrate_vmw_data_dir | default('/opt/os-migrate
 # ---------------------------------------------------------------------------
 # Specific to the precheck
 # ---------------------------------------------------------------------------
+# Which inspector to run over the nbdkit exports.
+#
+#   virt-inspector      guestfs-tools. Reports every OS on the disks and the
+#                       installed package list, so the cloud-init,
+#                       qemu-guest-agent and VMware-tools rules can run.
+#   virt-v2v-inspector  virt-v2v. No package list and one OS only, so those
+#                       rules are skipped - but it measures the allocated
+#                       bytes of each disk over NBD, which is what nbdcopy
+#                       will actually move, and gives a far better duration
+#                       estimate than the VMware Tools in-use figure.
+#
+# virt-v2v-inspector needs virt-v2v >= 2.11.6 and nbdkit-nbd-plugin on the
+# conversion host. The version floor is hard: reading an NBD URI with
+# "-i disk" only arrived in 2.11.6 (2.12.0 stable), and older builds - RHEL
+# 9.4 ships 2.4.0 - treat the URI as a filename and fail. The role checks this
+# before the module touches the source VM.
+guest_inspect_inspector: virt-inspector
+
+# Minimum virt-v2v that can read the nbdkit NBD exports. Exposed so a site
+# running a patched build can lower it; there is no reason to raise it.
+guest_inspect_v2v_min_version: 2.11.6
+
+# --root for virt-v2v-inspector. Its own default is "ask", which would prompt
+# on a multi-boot guest and then sit there until the timeout, since no module
+# has a terminal attached. Accepts first, single, or a device like /dev/sda2.
+guest_inspect_v2v_root: first
+
 # Skip the guest package list. Faster on a guest with many packages (the lab
 # RHEL 9.4 guest has 447 RPMs), at the cost of the cloud-init, guest-agent and
-# VMware-tools rules.
+# VMware-tools rules. Ignored by virt-v2v-inspector, which has no package list
+# to skip.
 guest_inspect_no_applications: false
 
 # Whether a blocking finding should fail the play. Off by default: the job of

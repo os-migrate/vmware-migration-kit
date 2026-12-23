@@ -1,8 +1,9 @@
 # guest_inspect
 
 Opt-in migration precheck. Exports a VM's disks with nbdkit, runs
-[`virt-inspector`](https://libguestfs.org/virt-inspector.1.html) across all of
-them, and answers three questions:
+[`virt-inspector`](https://libguestfs.org/virt-inspector.1.html) or
+[`virt-v2v-inspector`](https://libguestfs.org/virt-v2v-inspector.1.html) across
+all of them, and answers three questions:
 
 - **What are the risks on this guest?** Findings with a severity, a stable code,
   what was observed and what to do about it.
@@ -31,9 +32,64 @@ another snapshot on top of it.
 
 | Piece | Does what |
 |---|---|
-| `guest_inspect` Go module | One vCenter session: gathers facts, snapshots, exports every disk with nbdkit, runs virt-inspector, tears it all down. Returns raw XML plus facts. |
-| `virt_inspector_report` filter | Turns that XML into findings, estimate and suggested settings. Pure function. |
+| `guest_inspect` Go module | One vCenter session: gathers facts, snapshots, exports every disk with nbdkit, runs the inspector, tears it all down. Returns raw XML plus facts. |
+| `virt_inspector_report` filter | Turns that XML into findings, estimate and suggested settings. Pure function, and it accepts either dialect. |
 | this role | Wires the two together, writes artifacts, renders the summary, publishes to AAP. |
+
+## Choosing the inspector
+
+`guest_inspect_inspector` selects which tool runs over the exports. Both read
+the same nbdkit NBD URIs, so switching costs nothing but the packages.
+
+| | `virt-inspector` (default) | `virt-v2v-inspector` |
+|---|---|---|
+| Package | `guestfs-tools` | `virt-v2v` **>= 2.11.6** and `nbdkit-nbd-plugin` |
+| Operating systems reported | all of them | one (`--root`, see `guest_inspect_v2v_root`) |
+| Installed package list | yes | **no** |
+| cloud-init / qemu-guest-agent / VMware-tools rules | run | skipped, and the report says so |
+| Per-disk allocated size | no | **yes**, measured over NBD `base:allocation` |
+
+The allocated size is the reason to reach for `virt-v2v-inspector`. It is the
+number of bytes `nbdcopy` will actually move, measured over the same export the
+copy will read. The default basis is the VMware Tools in-use figure, which is a
+floor: it misses swap and unmounted filesystems, and blocks that were freed but
+never trimmed are still non-zero and still get copied. When allocated sizes are
+present the filter prefers them and labels the estimate `nbd_allocation`.
+
+What you give up is the package list, which `virt-v2v-inspector` has no
+equivalent for. Those rules are then reported as skipped rather than as passing
+— a missing `cloud-init` finding means "not checked", not "installed".
+
+```yaml
+# Better duration estimate, fewer guest rules
+guest_inspect_inspector: virt-v2v-inspector
+```
+
+### virt-v2v must be 2.11.6 or newer
+
+This is a hard floor, and most conversion hosts do not meet it today. The disks
+only ever exist as nbdkit NBD exports, and `-i disk` only learned to read an
+NBD URI in virt-v2v 2.11.6 — first stable release 2.12.0. Older builds run
+`access()` on the URI, decide it is a missing filename, and fail with:
+
+```
+virt-v2v-inspector: error: access: No such file or directory: nbd+unix:///?socket=...
+```
+
+RHEL 9.4 ships virt-v2v 2.4.0, which is far below this. Both `nbd+unix://` and
+`nbd://` are rejected there — it is not a matter of picking a different URI
+form. The role checks the version before the module touches the source VM and
+fails with an explanation rather than letting that error surface mid-run.
+
+Versions old enough to lack NBD input also predate the January 2026 change that
+added `<root>`, `<mountpoints>` and `<filesystems>` to the output, so they would
+feed the rules a guest with no filesystems at all and raise a spurious
+`DISK_COUNT_MISMATCH`. The version gate closes off both problems at once.
+
+`virt-v2v-inspector` defaults `--root` to `ask`, which would prompt on a
+multi-boot guest and then block until `guest_inspect_timeout` expires, since a
+module has no terminal. The role passes `first` instead, and the report carries
+a `SINGLE_ROOT_ASSUMED` note so that assumption is visible.
 
 Two things that look like design choices and are actually constraints:
 
@@ -131,7 +187,7 @@ name the module says so and lists both, rather than picking one — set
 |---|---|---|
 | Job stdout | Per-VM summary, then the wave table | yes |
 | `set_stats` → Artifacts tab | `guest_inspect_<vm>` per VM, `guest_inspect_wave` for the run | yes |
-| `<data_dir>/<vm>/virt-inspector.xml` | Raw virt-inspector output | **no, see below** |
+| `<data_dir>/<vm>/<inspector>.xml` | Raw inspector output, named after the tool: `virt-inspector.xml` or `virt-v2v-inspector.xml` | **no, see below** |
 | `<data_dir>/<vm>/guest_inspect.json` | The full report, including parsed guest detail | **no, see below** |
 
 ### The wave table

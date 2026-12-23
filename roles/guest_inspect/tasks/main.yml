@@ -6,22 +6,81 @@
 # thing being optimised there, and this buys the migration itself nothing.
 #
 # Runs on the conversion host: that is where nbdkit, the VDDK libraries and
-# guestfs-tools are. The module owns the whole lifetime - snapshot, nbdkit,
-# virt-inspector, teardown - because nbdkit is started with --exit-with-parent
+# the inspectors are. The module owns the whole lifetime - snapshot, nbdkit,
+# inspector, teardown - because nbdkit is started with --exit-with-parent
 # and would not survive a module that merely started it.
+#
+# Either virt-inspector (default) or virt-v2v-inspector can do the inspecting,
+# over the same exports. See guest_inspect_inspector in defaults/main.yml for
+# what each one buys you.
 
-- name: Check that virt-inspector is available
-  ansible.builtin.command: virt-inspector --version
+- name: Reject an unknown inspector before doing any work
+  ansible.builtin.fail:
+    msg: >-
+      guest_inspect_inspector must be virt-inspector or virt-v2v-inspector,
+      got {{ guest_inspect_inspector }}.
+  when: guest_inspect_inspector not in ['virt-inspector', 'virt-v2v-inspector']
+
+- name: Check that the inspector is available
+  ansible.builtin.command: "{{ guest_inspect_inspector }} --version"
   register: guest_inspect_version
   changed_when: false
   failed_when: false
 
-- name: Fail when guestfs-tools is missing
+- name: Fail when the inspector is missing
   ansible.builtin.fail:
     msg: >-
-      virt-inspector was not found on {{ inventory_hostname }}. Install the
-      guestfs-tools package on the conversion host.
+      {{ guest_inspect_inspector }} was not found on {{ inventory_hostname }}.
+      Install the
+      {{ 'guestfs-tools' if guest_inspect_inspector == 'virt-inspector' else 'virt-v2v' }}
+      package on the conversion host.
   when: guest_inspect_version.rc != 0
+
+# Everything virt-v2v-inspector needs beyond the binary itself. Checked here,
+# before the module takes a snapshot of the source VM, so a host that cannot
+# run it fails without touching the VM at all.
+- name: Check the virt-v2v prerequisites
+  when: guest_inspect_inspector == 'virt-v2v-inspector'
+  block:
+    # The disks only exist as NBD exports, and reading an NBD URI with -i disk
+    # was added in virt-v2v 2.11.6. Older builds, including the 2.4.0 that
+    # RHEL 9.4 ships, run access() on the URI, treat it as a missing filename
+    # and fail with "access: No such file or directory" - which looks like a
+    # bug in the kit rather than a version floor.
+    - name: Read the virt-v2v version
+      ansible.builtin.set_fact:
+        guest_inspect_v2v_version: >-
+          {{ (guest_inspect_version.stdout | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) | default('', true) }}
+
+    - name: Fail when virt-v2v is too old to read NBD URIs
+      ansible.builtin.fail:
+        msg: >-
+          virt-v2v-inspector on {{ inventory_hostname }} is
+          {{ guest_inspect_v2v_version | default('an unknown version', true) }},
+          which cannot read the nbdkit NBD exports this role produces. Reading
+          an NBD URI with "-i disk" needs virt-v2v 2.11.6 or later (2.12.0 is
+          the first stable release with it). Upgrade virt-v2v, or set
+          guest_inspect_inspector: virt-inspector.
+      when: >-
+        guest_inspect_v2v_version == '' or
+        guest_inspect_v2v_version is version(guest_inspect_v2v_min_version, '<')
+
+    # virt-v2v hands each NBD URI to nbdkit-nbd-plugin rather than reading it
+    # itself, and errors out mid-run if the plugin is absent.
+    - name: Probe the nbdkit nbd plugin
+      ansible.builtin.command: nbdkit nbd --version
+      register: guest_inspect_nbd_plugin
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when nbdkit-nbd-plugin is missing
+      ansible.builtin.fail:
+        msg: >-
+          virt-v2v-inspector reads the disks through nbdkit-nbd-plugin, which
+          was not found on {{ inventory_hostname }}. Install the
+          nbdkit-nbd-plugin package, or set
+          guest_inspect_inspector: virt-inspector.
+      when: guest_inspect_nbd_plugin.rc != 0
 
 - name: Check for hardware acceleration
   ansible.builtin.stat:
@@ -82,6 +141,8 @@
     no_applications: "{{ guest_inspect_no_applications }}"
     inspect_timeout: "{{ guest_inspect_timeout }}"
     debug: "{{ guest_inspect_debug }}"
+    inspector: "{{ guest_inspect_inspector }}"
+    v2v_root: "{{ guest_inspect_v2v_root }}"
   register: guest_inspect_result
 
 - name: Warn when a snapshot was left behind
@@ -117,10 +178,12 @@
     mode: '0755'
   delegate_to: localhost
 
-- name: Save the raw virt-inspector XML
+# Named after the tool, which leaves the virt-inspector path writing exactly
+# the virt-inspector.xml it always did.
+- name: Save the raw inspector XML
   ansible.builtin.copy:
     content: "{{ guest_inspect_result.xml }}"
-    dest: "{{ guest_inspect_output_dir }}/virt-inspector.xml"
+    dest: "{{ guest_inspect_output_dir }}/{{ guest_inspect_inspector }}.xml"
     mode: '0644'
   delegate_to: localhost
 

@@ -4,12 +4,21 @@
 ══════════════════════════════════════════════════════════════════════════════
  MIGRATION PRECHECK — {{ vm }}
 ══════════════════════════════════════════════════════════════════════════════
- {{ d.product_name | default('unknown OS') }} ({{ d.osinfo | default('?') }}), {{ d.arch | default('?') }}
- hostname {{ d.hostname | default('?') }}   root {{ d.root_device | default('?') }}
+{# The second argument makes default() fire on None as well as undefined. The
+   parsed fields are None when the inspector did not report them, and
+   virt-v2v-inspector never reports a hostname at all. #}
+ {{ d.product_name | default('unknown OS', true) }} ({{ d.osinfo | default('?', true) }}), {{ d.arch | default('?', true) }}
+ hostname {{ d.hostname | default('?', true) }}   root {{ d.root_device | default('?', true) }}
  firmware {{ d.firmware.effective | upper }} (per {{ d.firmware.source }})
  disks: {{ d.disks_detected | length }} inspected of {{ facts.disk_count | default('?') }} in vCenter{% if d.disks_detected %} ({{ d.disks_detected | join(', ') }}){% endif %}{% if not d.disk_count_reliable %}, LVM/multipath so the count is not reliable{% endif %}
 
- size: {{ (facts.used_bytes | default(0) | int / 1024**3) | round(1) }} GiB in use of {{ (facts.provisioned_bytes | default(0) | int / 1024**3) | round(1) }} GiB provisioned
+{# Show the figure the estimate was computed from, so the two agree. With
+   virt-v2v-inspector that is the allocated size measured over NBD, which is
+   not the same as the VMware Tools in-use figure in facts. #}
+{% set in_use = e.copy_bytes if (e.available and e.basis == 'used_bytes') else (facts.used_bytes | default(0) | int) %}
+ size: {{ (in_use | int / 1024**3) | round(1) }} GiB in use of {{ (facts.provisioned_bytes | default(0) | int / 1024**3) | round(1) }} GiB provisioned{% if e.available and e.copy_bytes_source == 'nbd_allocation' %} (measured over NBD){% elif e.available and e.copy_bytes_source == 'guest_filesystems' %} (VMware Tools, a floor){% endif %}
+
+ inspected by: {{ report.inspector | default('virt-inspector') }}
  snapshot: {% if facts.snapshot_taken | default(false) %}{{ 'taken and removed' if facts.snapshot_removed | default(false) else 'TAKEN AND STILL PRESENT - remove it by hand' }}{% else %}none taken{% endif %}
 
 

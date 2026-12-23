@@ -2,11 +2,13 @@
 
 DOCUMENTATION = r"""
 module: guest_inspect
-short_description: Inspect a VMware guest's filesystems with virt-inspector over nbdkit.
+short_description: Inspect a VMware guest's filesystems with virt-inspector or virt-v2v-inspector over nbdkit.
 description:
-  - Exports every disk of a VM with nbdkit and runs C(virt-inspector) against all of them at
+  - Exports every disk of a VM with nbdkit and runs an inspector against all of them at
     once, returning the raw XML together with the vSphere facts that only a vCenter session
     can supply.
+  - Either C(virt-inspector) or C(virt-v2v-inspector) can do the inspecting, over the same
+    exports. See O(inspector) for the trade-off between them.
   - The module returns XML rather than findings. The rules that turn it into risks, an
     estimate and suggested settings live in the
     C(os_migrate.vmware_migration_kit.virt_inspector_report) filter plugin, so they can be
@@ -81,10 +83,41 @@ options:
       - Extra C(key=value) parameters appended to the nbdkit command. Only honoured
         together with O(custom_nbdkit_plugin).
     type: dict
+  inspector:
+    description:
+      - Which inspector to run over the nbdkit exports.
+      - C(virt-inspector) reports every operating system on the disks plus the installed
+        package list, which the cloud-init, qemu-guest-agent and VMware-tools rules need.
+      - C(virt-v2v-inspector) reports one operating system and no package list, but adds
+        per-disk virtual and allocated sizes. The allocated figure is measured over NBD
+        C(base:allocation), so it is the number of bytes C(nbdcopy) will move, and makes a
+        far better duration estimate than the VMware Tools in-use figure.
+      - C(virt-v2v-inspector) additionally requires C(virt-v2v) B(2.11.6 or newer) and the
+        C(nbdkit-nbd-plugin) package, because virt-v2v proxies each NBD URI through the
+        latter.
+      - The version floor is hard. The disks exist only as nbdkit NBD exports, and reading
+        an NBD URI with C(-i disk) arrived in virt-v2v 2.11.6 (2.12.0 stable). Older
+        builds, including the 2.4.0 on RHEL 9.4, treat the URI as a filename and fail with
+        C(access: No such file or directory). The C(guest_inspect) role checks this before
+        calling the module; a standalone caller should check it too.
+    type: str
+    choices: [virt-inspector, virt-v2v-inspector]
+    default: virt-inspector
+  v2v_root:
+    description:
+      - Passed to C(virt-v2v-inspector) as C(--root). Ignored by C(virt-inspector).
+      - The tool's own default is C(ask), which prompts on a guest with more than one root
+        filesystem. A module has no terminal, so that would block until O(inspect_timeout)
+        expired.
+      - Accepts C(first), C(single), or a device such as C(/dev/sda2).
+    type: str
+    default: first
   no_applications:
     description:
       - Skip the guest package list. Considerably faster on a guest with many packages, at
         the cost of the rules that depend on it (cloud-init, qemu-guest-agent, VMware tools).
+      - Ignored when O(inspector) is C(virt-v2v-inspector), which never reports an
+        application list in the first place.
     type: bool
     default: false
   inspect_timeout:
@@ -100,7 +133,8 @@ options:
     default: false
 requirements:
   - nbdkit with the VDDK plugin
-  - guestfs-tools (virt-inspector)
+  - guestfs-tools (virt-inspector), when O(inspector) is C(virt-inspector)
+  - virt-v2v >= 2.11.6 and nbdkit-nbd-plugin, when O(inspector) is C(virt-v2v-inspector)
 notes:
   - Runs on the conversion host.
   - Takes and removes a VMware snapshot of the source VM.
@@ -130,11 +164,19 @@ EXAMPLES = r"""
 RETURN = r"""
 xml:
   description:
-    - The raw C(virt-inspector) XML, covering every disk of the VM.
-    - Feed it to the C(virt_inspector_report) filter rather than parsing it in a playbook.
+    - The raw inspector XML, covering every disk of the VM.
+    - C(virt-inspector) returns an C(<operatingsystems>) document and
+      C(virt-v2v-inspector) a C(<v2v-inspection>) one. The
+      C(virt_inspector_report) filter accepts either and detects which from the root
+      element, so feed it to that rather than parsing it in a playbook.
   returned: on success
   type: str
   sample: "<?xml version=\"1.0\"?>\n<operatingsystems>...</operatingsystems>"
+inspector:
+  description: Which inspector produced O(xml), so the dialect is known without sniffing it.
+  returned: on success
+  type: str
+  sample: virt-inspector
 facts:
   description: What vCenter knows about the VM, gathered in the same session.
   returned: always
