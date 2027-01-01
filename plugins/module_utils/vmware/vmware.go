@@ -82,7 +82,10 @@ type Domain struct {
 const maxChunkSize = 64 * 1024 * 1024
 
 func VMWareAuth(ctx context.Context, server string, user string, password string, insecureSkipVerify bool) (*govmomi.Client, error) {
-	u, _ := url.Parse("https://" + server + "/sdk")
+	u, err := url.Parse("https://" + server + "/sdk")
+	if err != nil {
+		return nil, fmt.Errorf("invalid vCenter server %q: %w", server, err)
+	}
 	ProcessUrl(u, user, password)
 	if insecureSkipVerify {
 		logger.Log.Warnf("TLS certificate verification is disabled for VMware client")
