@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	moduleutils "vmware-migration-kit/plugins/module_utils"
@@ -442,7 +443,12 @@ func NbdCopy(socket, device string, assumeZero bool, extraOpts map[string]interf
 		return err
 	}
 
+	// Wait closes the pipes, so both must be drained before calling it.
+	var wg sync.WaitGroup
+	wg.Add(2)
+
 	go func() {
+		defer wg.Done()
 		reader := bufio.NewReader(stdoutPipe)
 		for {
 			line, err := reader.ReadString('\n')
@@ -459,6 +465,7 @@ func NbdCopy(socket, device string, assumeZero bool, extraOpts map[string]interf
 	}()
 
 	go func() {
+		defer wg.Done()
 		reader := bufio.NewReader(stderrPipe)
 		for {
 			line, err := reader.ReadString('\n')
@@ -473,6 +480,7 @@ func NbdCopy(socket, device string, assumeZero bool, extraOpts map[string]interf
 			}
 		}
 	}()
+	wg.Wait()
 	if err := cmd.Wait(); err != nil {
 		logger.Log.Infof("Failed to run nbdcopy: %v", err)
 		return err
@@ -626,7 +634,12 @@ func V2VConversion(path, rsPath, bsPath, extraOpts string, debug bool, multiDisk
 		logger.Log.Infof("Failed to run virt-v2v: %v", err)
 		return err
 	}
+	// Wait closes the pipes, so both must be drained before calling it.
+	var wg sync.WaitGroup
+	wg.Add(2)
+
 	go func() {
+		defer wg.Done()
 		reader := bufio.NewReader(stdoutPipe)
 		for {
 			line, err := reader.ReadString('\n')
@@ -643,6 +656,7 @@ func V2VConversion(path, rsPath, bsPath, extraOpts string, debug bool, multiDisk
 	}()
 
 	go func() {
+		defer wg.Done()
 		reader := bufio.NewReader(stderrPipe)
 		for {
 			line, err := reader.ReadString('\n')
@@ -657,6 +671,7 @@ func V2VConversion(path, rsPath, bsPath, extraOpts string, debug bool, multiDisk
 			}
 		}
 	}()
+	wg.Wait()
 	if err := cmd.Wait(); err != nil {
 		return err
 	}
