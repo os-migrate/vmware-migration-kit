@@ -20,6 +20,7 @@ package openstack
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"time"
 	"vmware-migration-kit/plugins/module_utils/logger"
@@ -159,14 +160,16 @@ func WaitForPortStatus(client *gophercloud.ServiceClient, portID, status string,
 	for i := 0; i < timeout; i++ {
 		port, err := ports.Get(context.TODO(), client, portID).Extract()
 		if err != nil {
-			// If port is not found, it might be deleted (which is what we want)
-			if status == "deleted" {
+			// A port that is not found has been deleted (which is what we want)
+			if status == "deleted" && gophercloud.ResponseCodeIs(err, http.StatusNotFound) {
 				return nil
 			}
 			logger.Log.Infof("Failed to get port status: %v", err)
-			return err
-		}
-		if port.Status == status {
+			if status != "deleted" {
+				return err
+			}
+			// Any other error says nothing about the port: keep polling
+		} else if port.Status == status {
 			return nil
 		}
 		time.Sleep(5 * time.Second)
